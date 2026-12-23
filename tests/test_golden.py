@@ -5,6 +5,12 @@ the reference Julia implementation. Discrete outputs (status, count, t_index)
 must match exactly; continuous outputs are compared with the tolerances 
 (rtol=1e-5/atol=1e-6 for x/y/vx/vy, rtol=1e-4 for score, to accommodate Float32 
 accumulation-order differences between the two languages).
+
+What VTTrac.jl v2.0.0 calls score, and compares with `Sth0` and `Sth1`, is the
+height of the peak that it fits to the scores of the windows. `_run_as_in_julia`
+derives it from our `score_grids`.
+
+The same inputs also go through the implementation in reference.py.
 """
 
 import glob
@@ -15,9 +21,25 @@ import numpy as np
 import pytest
 
 import pyvttrac as vt
+from reference import Reference, check
 
 GOLDEN_DIR = os.path.join(os.path.dirname(__file__), "data", "golden")
 GOLDEN_FILES = sorted(glob.glob(os.path.join(GOLDEN_DIR, "*.npz")))
+
+# In these cases, VTTrac.jl v2.0.0 lets the values of masked template pixels
+# into the scores (see tests/test_unusable_pixels.py), so that positions and
+# scores differ on purpose. Only reference.py is left to compare them with.
+MASKED_TEMPLATES = {
+    "ncov_mask_gaussian_noninteger_combo.npz",
+    "ncov_mask_sparse_min1.npz",
+    "xcor_mask_dense_min1.npz",
+    "xcor_mask_sparse_min1.npz",
+}
+
+
+def _skip_masked_templates(path):
+    if os.path.basename(path) in MASKED_TEMPLATES:
+        pytest.skip("VTTrac.jl v2.0.0 does not ignore the masked pixels of a template")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -29,7 +51,7 @@ def _require_golden_data():
         )
 
 
-def _run_case(path):
+def _run_case(path, **changes):
     d = np.load(path)
     params = json.loads(bytes(d["params_json"]).decode("utf-8"))
 
@@ -63,8 +85,7 @@ def _run_case(path):
 
     diagnostics = bool(params["out_subimage"] or params["out_score_ary"])
 
-    res = vt.track(
-        z, x0, y0, t0=t0,
+    kwargs = dict(
         template=(params["nsy"], params["nsx"]),
         nsteps=params["ntrac"],
         time=t,
@@ -83,12 +104,39 @@ def _run_case(path):
         diagnostics=diagnostics,
         **search_kwargs,
     )
-    return res, d, params
+    return vt.track(z, x0, y0, t0=t0, **(kwargs | changes)), d, params
+
+
+def _height_of_fitted_peak(scores, params):
+    k, l = np.argwhere(scores.T == np.nanmax(scores))[-1]
+    five = scores[[l, l, l, l - 1, l + 1], [k, k - 1, k + 1, k, k]].astype(np.float64)
+    if params["subgrid_gaus"]:
+        five = np.log(five)
+    c, left, right, below, above = five
+    height = c
+    if params["subgrid"]:
+        height += (right - left) ** 2 / (2 * c - left - right) / 8 + (above - below) ** 2 / (2 * c - below - above) / 8
+    return np.exp(height) if params["subgrid_gaus"] else height
+
+
+def _run_as_in_julia(path):
+    """Run a case with the score and the thresholds of VTTrac.jl v2.0.0."""
+    res, d, params = _run_case(path, min_score=-np.inf, diagnostics="score_grids")
+    for m in range(res.count.size):
+        for j in np.flatnonzero(~np.isnan(res.score[:, m])):
+            res.score[j, m] = _height_of_fitted_peak(res.score_grids[j, ..., m], params)
+            if res.score[j, m] < params["Sth1" if j else "Sth0"]:
+                res.status[m], res.count[m] = vt.Status.SCORE_BELOW_THRESHOLD, j + 1 if j else 0
+                res.t_index[j + 1:, m] = -1
+                for a in (res.x[1:], res.y[1:], res.vx, res.vy, res.score):
+                    a[j:, m] = np.nan
+                break
+    return res, d
 
 
 @pytest.mark.parametrize("path", GOLDEN_FILES, ids=[os.path.basename(p) for p in GOLDEN_FILES])
 def test_golden_discrete_outputs(path):
-    res, d, _ = _run_case(path)
+    res, d = _run_as_in_julia(path)
     np.testing.assert_array_equal(res.count, d["count"], err_msg="count")
     np.testing.assert_array_equal(res.status, d["status"], err_msg="status")
     np.testing.assert_array_equal(res.t_index, d["t_index"], err_msg="t_index")
@@ -96,7 +144,8 @@ def test_golden_discrete_outputs(path):
 
 @pytest.mark.parametrize("path", GOLDEN_FILES, ids=[os.path.basename(p) for p in GOLDEN_FILES])
 def test_golden_continuous_outputs(path):
-    res, d, _ = _run_case(path)
+    _skip_masked_templates(path)
+    res, d = _run_as_in_julia(path)
     for name in ("x", "y", "vx", "vy"):
         np.testing.assert_allclose(
             getattr(res, name), d[name], rtol=1e-5, atol=1e-6, equal_nan=True, err_msg=name
@@ -108,24 +157,23 @@ def test_golden_continuous_outputs(path):
 
 @pytest.mark.parametrize("path", GOLDEN_FILES, ids=[os.path.basename(p) for p in GOLDEN_FILES])
 def test_golden_diagnostics(path):
+    _skip_masked_templates(path)
     if "zss" not in np.load(path).files and "score_ary" not in np.load(path).files:
         pytest.skip("case has no diagnostics output")
     res, d, params = _run_case(path)
 
     if "zss" in d.files:
         # golden zss is (ntrac+1, nsy, nsx, n) (Julia axis order); pyvttrac's
-        # templates is (nsteps+1, nsy, nsx, *seed_shape). Untracked steps are
-        # left at each side's fill value (0.0 in both, since none of the
-        # diagnostics golden cases set a missing_value) -- status/count
-        # parity (checked above) guarantees the written/unwritten regions
-        # line up, so a direct tolerance comparison is valid everywhere.
+        # templates is (nsteps+1, nsy, nsx, *seed_shape). (All seeds are
+        # tracked to the end in these cases.)
         golden_zss = d["zss"]
         np.testing.assert_allclose(
             res.templates.reshape(golden_zss.shape), golden_zss,
             rtol=1e-5, atol=1e-6, err_msg="templates/zss",
         )
     if "score_ary" in d.files:
-        golden_scr = d["score_ary"]
+        # -999 stands for a window without a score, for which we have NaN.
+        golden_scr = np.where(d["score_ary"] == -999.0, np.nan, d["score_ary"])
         # Looser atol than the primary `score` field: this array holds every
         # candidate window's score (not just the selected peak), so it has
         # many more near-zero entries where Float32 accumulation-order noise
@@ -134,6 +182,29 @@ def test_golden_diagnostics(path):
             res.score_grids.reshape(golden_scr.shape), golden_scr,
             rtol=1e-4, atol=1e-5, err_msg="score_grids/score_ary",
         )
+        if not np.isnan(golden_scr).all():
+            np.testing.assert_allclose(res.score, np.nanmax(golden_scr, axis=(1, 2)), rtol=1e-4, err_msg="score")
+
+
+@pytest.mark.parametrize("path", GOLDEN_FILES, ids=[os.path.basename(p) for p in GOLDEN_FILES])
+def test_reference_for_golden_inputs(path):
+    res, d, params = _run_case(path)
+    ref = Reference(
+        d["z"], d["t"], d["mask"] if "mask" in d.files else None, params["zmiss"],
+        template=(params["nsy"], params["nsx"]),
+        radius=res.search_radius,
+        step=params["itstep"],
+        method=params["score_method"],
+        subgrid=("gaussian" if params["subgrid_gaus"] else "paraboloid") if params["subgrid"] else None,
+        min_score=(params["Sth0"], params["Sth1"]),
+        max_velocity_change=None if params["vxch"] is None else (params["vych"], params["vxch"]),
+        min_contrast=params["Cth"],
+        min_peak_prominence=params["peak_inside_th"],
+        fixed_template=params["use_init_temp"],
+        min_samples=params["min_samples"],
+    )
+    first_guess = (d["vyg_in"], d["vxg_in"]) if "vyg_in" in d.files else (0.0, 0.0)
+    check(res, ref, d["x0_in"], d["y0_in"], d["tid0_in"], first_guess)
 
 
 def test_all_status_codes_covered_by_golden_suite():

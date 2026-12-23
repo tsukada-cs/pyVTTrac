@@ -75,29 +75,38 @@ code table.
   previous step's velocity forward as the next search center.
   `vt.concat_bidirectional()` stitches a forward and a backward run from the
   same starting point into one trajectory.
-- **Screening**: `min_score` (first step vs. subsequent steps), an optional
-  `max_velocity_change` trajectory-consistency check, an optional
-  `min_contrast` template check, and an optional `min_peak_prominence`
-  interior-peak check.
-- **Missing data**: `mask` (boolean, `True` = ignore) and/or `missing_value`
-  (a sentinel in `z`); `NaN` in `z` is always treated as missing as well.
+- **Screening**: `min_score` for the score of the best window (first step vs.
+  subsequent steps), an optional `max_velocity_change` trajectory-consistency
+  check, an optional `min_contrast` template check, and an optional
+  `min_peak_prominence` interior-peak check.
+- **Missing data**: seeds that would need a missing pixel (`missing_value`, `NaN`,
+  infinite, or hidden in a masked array) are given up; pixels under a `mask`
+  (boolean, `True` = ignore) are left out of the scores, for which a quarter of
+  the template must be visible (`min_samples`). What cannot be compared, such as
+  a constant background, has no score. See
+  [the rules](docs/api.md#missing-masked-and-constant-pixels).
 - **Coordinates**: positions/velocities are index-based (grid spacing = 1) by
   default; pass a `pyvttrac.Grid` to work in physical units instead.
 
 ## Performance
 
 The Fortran core is called once per `track()` invocation (not once per
-tracking step), and OpenMP-parallelizes across seed points. On a benchmark (400×400×12 field, 7396 seeds, 5 steps),
-sequential tracking is faster than the Julia backend it replaces, and scales
-close to linearly with the `workers` parameter:
+tracking step). It runs in parallel over the seeds (OpenMP) and scores eight
+neighboring windows of the search range at a time (SIMD). Dense seeds share sums
+with their neighbors, so that the time per seed hardly depends on the template
+size. The results are the same to the last bit for any number of workers.
+Whether a seed is tracked alone or together with many others makes a difference
+of the order of rounding errors.
 
-```text
-workers=1   0.145 s   (Julia v2.0.0 backend: 0.244 s)
-workers=8   0.021 s
-workers=-1  0.014 s   (all cores)
-```
+| 400×400 pixels, on a Xeon Silver 4214R | `workers=1` | `workers=8` |
+|---|---|---|
+| 7,396 seeds 4 pixels apart, 7×7 template, search radius 3, 5 steps | 0.10 s (Julia v2.0.0 backend: 0.24 s) | 0.02 s |
+| 116,281 seeds 1 pixel apart, 15×15 template, search radius 10, 1 step | 0.24 s | 0.05 s |
 
-Reproduce with `python tools/bench.py`.
+Reproduce with `python tools/bench.py`. To avoid needless work, pass `z` as a
+C-contiguous `float32` array, which is used without a copy, and ask for
+`diagnostics="score_grids"` only if you need the scores of all windows. Other
+Python threads, including other `track()` calls, can run while one is tracking.
 
 ## Installation
 
@@ -130,8 +139,9 @@ pytest
 
 - [`VTTrac.jl`](https://github.com/tsukada-cs/VTTrac.jl) by Taiga Tsukada —
   the Julia implementation this package was originally built on top of (up
-  to v1), and whose v2.0.0 algorithm this package's Fortran core is a direct
-  port of. It also serves as this package's reference implementation for
+  to v1), and whose v2.0.0 algorithm this package's Fortran core is a port of
+  ([with corrections](docs/migration-v1-to-v2.md#differences-from-vttracjl-v200)).
+  It also serves as this package's reference implementation for
   golden-data testing (`tools/gen_golden.jl`).
 - [`VTTrac`](https://github.com/thorinouchi/VTTrac) by Takeshi Horinouchi —
   the original implementation `VTTrac.jl` (and, transitively, pyVTTrac) is

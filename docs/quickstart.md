@@ -25,7 +25,7 @@ import numpy as np
 nt, ny, nx = 20, 80, 100
 t = np.arange(nt, dtype=np.float64)
 tg, yg, xg = t[:, None, None], np.arange(ny)[None, :, None], np.arange(nx)[None, None, :]
-k = 2 * np.pi / 12
+k = 2 * np.pi / 30
 cx, cy = 1.2, 1.2
 z = (np.sin(k * (xg - cx * tg)) * np.cos(k * (yg - cy * tg))).astype(np.float32)
 ```
@@ -41,7 +41,7 @@ image:
 ```python
 import pyvttrac as vt
 
-x0, y0 = vt.seed_grid(z.shape, spacing=(1.0, 2.5), margin=(10.5, 7.5))
+x0, y0 = vt.seed_grid(z.shape, spacing=(5.0, 2.5), margin=(10.5, 7.5))
 ```
 
 You can just as easily pass your own arbitrary-shaped `x0`/`y0` arrays
@@ -74,7 +74,7 @@ res.ok            # bool array, seed_shape: which seeds tracked to completion
 res.status        # Status enum values, seed_shape: why a seed stopped, if it did
 res.x, res.y      # (nsteps+1, *seed_shape): tracked positions (NaN once invalid)
 res.vx, res.vy    # (nsteps,   *seed_shape): velocities between steps
-res.score         # (nsteps,   *seed_shape): match quality at each step
+res.score         # (nsteps,   *seed_shape): highest score (correlation) at each step
 res.t_index       # (nsteps+1, *seed_shape): time index at each step (-1 once invalid)
 ```
 

@@ -16,6 +16,118 @@
   refinement; a fully masked boundary cannot veto an interior peak).
   Default `None` keeps behavior bit-identical to 2.2.0.
 
+### Changed
+
+- **`score` is the score of the best window**, and `min_score` is compared with
+  it. With `method="xcor"`, it is the correlation coefficient of the template and
+  this window. Before, `score` was the height of the peak that `subgrid` fits to
+  the scores. This is no correlation: it could exceed 1, and a step passed
+  `min_score` although no window correlated that well. Positions and velocities
+  are the same, but the same `min_score` is a little stricter now. For images of
+  clouds, lowering it by 0.01 to 0.03 accepts about as many steps as before; for
+  finer textures and `subgrid="gaussian"`, it takes more. Do not mix scores from
+  before and after this change. (With `subgrid=None`, nothing changes.)
+- **`min_samples`** is a quarter of the template's pixels by default, instead of 1.
+  It matters only with a `mask`. A few visible pixels often correlate by chance,
+  so fewer of the accepted steps are wrong now. Large templates are given up
+  sooner where much of them is masked, and a lower number tracks more of them.
+  `min_samples=1` accepts as few pixels as possible (now 3).
+- **Faster tracking, same results up to rounding errors** (apart from the other
+  changes listed here).
+  - Windows are scored eight at a time with SIMD instructions. This alone makes
+    tracking about 2 to 6 times faster; larger templates and masks gain the most. On
+    x86-64, the results of seeds that are not dense remain identical to those of
+    the previous version to the last bit.
+  - Dense seeds take their scores from sums of products that they share with
+    their neighbors. For a 13×13 template and a seed at every pixel, tracking is
+    now about 15, 30 and 50 times faster than before for a search radius of 3, 8
+    and 30. (This does not apply to `method="ncov"`, nor to seeds with missing or
+    masked pixels in reach. `diagnostics="score_grids"` takes additional time.)
+    These sums are in double precision, which makes the scores and subpixel
+    positions of dense seeds more accurate: the previous ones, in single
+    precision, were typically off by less than 1e-6 in score and 1e-4 pixels,
+    and by up to about 1e-3 where the contrast is low compared to the values
+    themselves. If two windows are so close in score that rounding decides, the
+    previous method is used. In rare cases a tiny difference in position still
+    leads to another track or status in a later step, just as if the seed had
+    been moved by as little.
+  - `track()` no longer scans all of `z` on every call, and it no longer copies
+    `z` if there is a `NaN` in it, nor `mask`. Input that needs a conversion is
+    converted only for the frames that tracking can reach. There is no need to
+    cut `z` to these frames beforehand.
+  - No more threads are started than there are seeds, which makes calls for a
+    few seeds much faster on machines with many cores.
+  - The GIL is released while the core is running, so other Python threads,
+    including other `track()` calls, can run at the same time.
+  - `TrackResult.to_dataframe()` is several times faster for many seeds.
+- `templates` and `score_grids` are `NaN` where nothing was computed, instead of
+  0 and -999.
+- `search_radius` must be at least 1, a template must have at least 3 pixels,
+  and numbers of pixels and steps as well as `t0` must be whole numbers;
+  anything else is a `ValueError` now. Before, fractions were cut off, and
+  smaller radii and templates gave no or meaningless results.
+
+### Fixed
+
+Wrong results that came with `Status.OK`. Results change where images have
+constant areas or are masked, and in the special cases below.
+
+- **Constant areas and masks**: a window without a score had a score of -999,
+  which took part in the subpixel fit of a peak next to it. This gave scores of
+  up to 250 and wrong displacements at the edges of clouds over a uniform
+  background. A peak next to a window without a score is now rejected
+  (`PEAK_NOT_FOUND`).
+- **Constant templates** and windows, such as saturated ones, were recognized
+  only if the rounding errors of their variance happened to cancel. Else,
+  arbitrary displacements were accepted. Such templates are now rejected
+  (`LOW_CONTRAST`), and such windows have no correlation.
+- **Masked pixels of a template** entered the score if none was masked in the
+  search region, the template itself if it was between pixels (as in every step
+  but the first), and the checks of `min_contrast` and `min_peak_prominence`.
+  With a mask, more templates may therefore fail a given `min_contrast` than
+  before: the difference between a cloud and the masked pixels around it does
+  not count any more.
+- **Few visible pixels**: any 2 pixels correlate perfectly, which was accepted
+  with `min_samples=1`, the previous default. At least 3 are now required.
+- **Missing pixels**: `missing_value=nan` turned off the check for `NaN`.
+  Infinite values were not missing. The hidden elements of NumPy masked arrays
+  (`z`, `mask`, `x0`, `y0`, `t0`, `first_guess`, `time`), which netCDF4 returns
+  for fill values, were used as if they were valid. (Those in `z` that `mask`
+  covers, too, are ignored, as before.) A template between pixels
+  could contain a missing pixel, while other seeds failed because of one that
+  they did not use; and for even template sizes, a column and a row at the edge
+  of the image could not be used.
+- **Magnitude**: with values above about 1e9 or below 1e-10 (if there is a
+  mask; else 1e18 and 1e-20), sums left the range of single precision, and peaks
+  were lost or wrong. The unit of the images now matters only for
+  `min_contrast`.
+- **Time**: with unevenly spaced `time`, `search_velocity` was converted to a
+  search radius with the mean interval, so that a search over a longer one did
+  not go as far as it should. Each step now has its own radius. `time` that is
+  not strictly increasing or decreasing (e.g. hours that start over at midnight,
+  or a date that is `NaT`) gave infinite or wrong velocities and is now a
+  `ValueError`. Nanoseconds since 1970 were rounded to multiples of 256.
+- **Seeds that are nowhere**: `NaN` in `t0` meant frame 0, and very large
+  numbers for `t0` or `first_guess` could wrap around to a valid frame or place.
+- **Grid**: `grid="auto"` and `Grid.from_coords()` took the spacing from the
+  first two coordinates only. In single precision, this misplaced seeds by up to
+  0.2 pixels at the far end of a large image, or the coordinates were rejected
+  as not equally spaced. `Grid` accepted `NaN`, infinity and `unit_factor=0`, and
+  a `grid` of another type was ignored.
+- `to_xarray()`: `step_v` was wrong for `step` other than 1 and -1, and seeds
+  close to, but not exactly on a regular grid were moved onto it.
+- `to_dataframe()`: `step` of a `concat_bidirectional()` result now counts from
+  the origin.
+- `concat_bidirectional()` joined legs that started from different positions.
+  This is now a `ValueError`.
+- A position or velocity of exactly -999, and pixels of exactly -3.4028235e38,
+  are no longer taken for missing.
+- Documentation: `max_velocity_change` rejects a step if *either* component
+  changes by more than the limit, not both; `Grid.unit_factor` for velocities
+  in m/s is the inverse of the time between frames in seconds, not the time
+  itself; the quickstart document now shows the same numbers as
+  `examples/quickstart.py`.
+
 ## 2.2.0
 
 Practical ergonomics from real usage: less boilerplate wiring physical units

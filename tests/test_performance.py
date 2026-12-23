@@ -4,6 +4,7 @@ without being sensitive to CI-runner variance. For the strict section-11
 benchmark gate against VTTrac.jl, see tools/bench.py (run manually, not in CI).
 """
 
+import threading
 import time
 
 import numpy as np
@@ -44,10 +45,10 @@ def test_openmp_workers_do_not_slow_things_down():
     specific speedup ratio (shared/throttled CI runners can't guarantee one).
     """
     z = _field()
-    x0, y0 = vt.seed_grid(z.shape, spacing=4, margin=10)
+    x0, y0 = vt.seed_grid(z.shape, spacing=2, margin=10)
     kwargs = dict(template=(7, 7), search_velocity=(2.0, 2.0), nsteps=5)
 
-    def best_of(workers, repeats=3):
+    def best_of(workers, repeats=10):
         best = None
         for _ in range(repeats):
             t0 = time.perf_counter()
@@ -58,5 +59,28 @@ def test_openmp_workers_do_not_slow_things_down():
 
     t_serial = best_of(1)
     t_parallel = best_of(-1)  # all cores
-    # Generous slack (2x) to absorb noise/oversubscription on shared CI hosts.
-    assert t_parallel < t_serial * 2.0 + 0.05
+    # Generous slack to absorb noise/oversubscription on shared CI hosts.
+    assert t_parallel < t_serial * 2.0 + 0.2
+
+
+def test_other_python_threads_run_while_tracking():
+    """The core releases the GIL."""
+    z = _field(nt=2)
+    x0, y0 = vt.seed_grid(z.shape, spacing=1, margin=25)
+    ticks, stop = [], threading.Event()
+
+    def clock():
+        while not stop.wait(0.001):
+            ticks.append(time.perf_counter())
+
+    thread = threading.Thread(target=clock)
+    thread.start()
+    try:
+        # a fraction of a second of work for one thread
+        t0 = time.perf_counter()
+        vt.track(z, x0, y0, template=21, search_radius=10, nsteps=1, method="ncov", workers=1)
+        t1 = time.perf_counter()
+    finally:
+        stop.set()
+        thread.join()
+    assert sum(t0 < t < t1 for t in ticks) > 5  # if the GIL were held: at most a few, before and after the core

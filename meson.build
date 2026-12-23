@@ -17,7 +17,11 @@ fc = meson.get_compiler('fortran')
 
 omp_dep = dependency('openmp', language: 'fortran', required: get_option('use_openmp'))
 
-fortran_args = ['-cpp']
+# -fopenmp-simd: honor the `!$omp simd` directives of lanes.f90 in a build
+# without OpenMP, too. -fno-loop-unroll-and-jam: GCC's unroll-and-jam would
+# otherwise rearrange the same loops such that they can no longer be vectorized,
+# which makes them about four times slower.
+fortran_args = ['-cpp'] + fc.get_supported_arguments('-fopenmp-simd', '-fno-loop-unroll-and-jam')
 if get_option('native_optimization')
     fortran_args += fc.get_supported_arguments('-march=native')
 endif
@@ -26,10 +30,10 @@ if get_option('debug_bounds_check')
 endif
 
 # Never add -ffast-math/-Ofast (or any flag implying -fno-signed-zeros/
-# -ffinite-math-only) to fortran_args: core.f90's find_score_peak() relies on
-# IEEE-compliant NaN comparisons (NaN >= x is false) to skip missing scores,
-# and store_score()'s division-by-zero-variance paths rely on IEEE-compliant
-# 0/0 -> NaN rather than a trap or an optimizer-assumed-unreachable branch.
+# -ffinite-math-only/-fassociative-math) to fortran_args. Missing pixels can be
+# NaN, and windows without a score are; has_missing() and locate_max() rely on
+# IEEE-compliant comparisons with NaN (always false) to find or skip them. And
+# lanes.f90 and shared.f90 rely on the order in which terms are added.
 
 incdir_numpy = run_command(py,
     ['-c', 'import numpy; print(numpy.get_include())'],

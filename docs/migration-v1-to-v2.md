@@ -58,14 +58,15 @@ ds = res.to_xarray()
 | `ixhw`, `iyhw` | `search_radius=(iy, ix)` | Order flipped, as above. |
 | `ntrac` | `nsteps` | |
 | `itstep` | `step` | Negative = backward tracking, same as v1. |
-| `Sth0`, `Sth1` | `min_score=(first, subsequent)` | A scalar applies to both. |
+| `Sth0`, `Sth1` | `min_score=(first, subsequent)` | A scalar applies to both. It is compared with the score of the best window, not with the height of the fitted peak (see [below](#differences-from-vttracjl-v200)). |
+| `min_samples` | `min_samples` | The default is a quarter of the template's pixels instead of 1. |
 | `vxch`, `vych` | `max_velocity_change=(dvy, dvx)` | Only active when both components are given (positive), same as v1. |
 | `Cth` | `min_contrast` | |
 | `peak_inside_th` | `min_peak_prominence` | |
 | `use_init_temp` | `fixed_template` | |
 | `score_method` | `method` | Same values: `"xcor"`, `"ncov"`. |
 | `subgrid`, `subgrid_gaus` (2 bools) | `subgrid="paraboloid"` / `"gaussian"` / `None` | The two v1 booleans collapse into one parameter. |
-| `zmiss` | `missing_value` | NaN in `z` is *also* always treated as missing now, regardless of `missing_value` (new in v2). |
+| `zmiss` | `missing_value` | NaN and infinity in `z` are *also* always treated as missing now, regardless of `missing_value` (new in v2). |
 | `fmiss`, `imiss` | *(removed)* | v1 let you pick the missing-value sentinels (default `-999.0`/`-999`); v2 always uses `NaN`/`-1` (see below) and does not expose a choice. |
 | `out_subimage`, `out_score_ary` | `diagnostics=True` | Both diagnostic outputs are now controlled by one flag: `TrackResult.templates` / `.score_grids`. |
 | `vxg0`, `vyg0` | `first_guess=(vy0, vx0)` | Order flipped, as above. |
@@ -139,6 +140,41 @@ different output between v1 and v2** for these reasons:
 fixed, not a new bug in v2.** If you depend on any of the above for
 reproducing a specific historical result, pin `pyVTTrac<2` rather than
 patching around it.
+
+## Differences from VTTrac.jl v2.0.0
+
+Versions after 2.2.0 also differ from `VTTrac.jl` v2.0.0, on purpose, mostly
+where it returns wrong displacements with status 0 (`OK`) or rejects good ones:
+
+1. **Windows without a score** are left out. `VTTrac.jl` gives them a score of
+   -999, which it also uses when it refines a peak next to one of them. This
+   affects images with constant areas (uniform background, saturation) and
+   masks. A peak next to such a window is now rejected (`PEAK_NOT_FOUND`).
+2. **Constant templates** are always rejected (`LOW_CONTRAST`), and constant
+   windows never have a correlation. `VTTrac.jl` recognizes them only if their
+   variance is computed as exactly 0; if it is a rounding error, scores are
+   arbitrary.
+3. **Masked pixels of a template** never count. `VTTrac.jl` uses them if no
+   pixel in the search region is masked, and always when it interpolates a
+   template or checks its contrast.
+4. **Missing pixels and the edges of the image** matter where they are used.
+   `VTTrac.jl` looks for missing pixels one column or row off if a template is
+   interpolated with the previous one, and it requires one column and row more
+   than it uses if the template size is even.
+5. **Fewer than 3 jointly visible pixels** never give a score. Unless
+   `min_samples` is given, a quarter of the template's pixels must be visible.
+6. **Infinite pixels** are missing, and values above about 1e9 or below 1e-10 no
+   longer leave the range of single precision.
+7. **Unevenly spaced `time`**: every step has the search radius that
+   `search_velocity` asks for in its own interval. `VTTrac.jl` uses the mean
+   interval for all steps.
+8. **`score`** is that of the best window, and `min_score` is compared with it.
+   `VTTrac.jl` takes the height of the peak that it fits to the scores (with
+   `subgrid`). This is no correlation: it is higher than that of any window, and
+   often above 1. The same threshold is therefore a little stricter now.
+
+Positions, velocities and scores are the same otherwise, up to rounding errors
+(see `tests/test_golden.py`).
 
 ## Other things worth knowing
 

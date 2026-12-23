@@ -149,6 +149,17 @@ def test_requires_shared_origin():
         vt.concat_bidirectional(f, b)
 
 
+def test_requires_the_same_seeds():
+    f, _ = _forward_backward(x0=np.array([30.0, 25.0]), y0=np.array([30.0, 30.0]))
+    for x, y in (([30.0, 26.0], [30.0, 30.0]), ([30.0, 25.0], [30.0, 31.0]), ([25.0, 30.0], [30.0, 30.0])):
+        _, b = _forward_backward(x0=np.array(x), y0=np.array(y))
+        with pytest.raises(ValueError, match="same positions"):
+            vt.concat_bidirectional(f, b)
+    # seeds that are no positions are the same if they are so in both
+    f, b = _forward_backward(x0=np.array([30.0, np.nan]), y0=np.array([30.0, 30.0]))
+    assert vt.concat_bidirectional(f, b).count.tolist() == [7, 1]
+
+
 def test_diagnostics_both_or_neither_required():
     f, b = _forward_backward(diagnostics=True)
     f_no_diag, b_no_diag = _forward_backward(diagnostics=False)
@@ -199,3 +210,12 @@ def test_to_xarray_on_combined_result():
     ds = c.to_xarray()
     np.testing.assert_array_equal(ds["step"].values, np.arange(-nb, nf + 1))
     np.testing.assert_allclose(ds["step_v"].values, np.arange(-nb, nf) + 0.5)
+
+
+def test_to_dataframe_counts_steps_from_the_origin():
+    pytest.importorskip("pandas")
+    f, b = _forward_backward(nsteps_fwd=3, nsteps_bwd=2)
+    df = vt.concat_bidirectional(f, b).to_dataframe()
+    assert df["step"].tolist() == [-2, -1, 0, 1, 2, 3]
+    assert df["t_index"].tolist() == [3, 4, 5, 6, 7, 8]
+    assert (df["x"][df["step"] == 0] == 30.0).all()

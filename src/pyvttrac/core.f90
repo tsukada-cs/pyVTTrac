@@ -1,11 +1,17 @@
 ! pyvttrac computational core.
 !
-! Fortran port of VTTrac.jl v2.0.0 (https://github.com/tsukada-cs/VTTrac.jl).
+! Fortran port of VTTrac.jl v2.0.0 (https://github.com/tsukada-cs/VTTrac.jl),
+! with some corrections: see "Differences from VTTrac.jl v2.0.0" in
+! docs/migration-v1-to-v2.md.
 ! A single public entry point, `track`, is exposed: one Fortran call performs
 ! the entire multi-step, multi-seed tracking run. 
-! The `m` (seed) loop is parallelized with OpenMP;
-! everything touched inside it is either read-only shared data or a
-! thread-private automatic array, so no explicit locking is needed.
+! The loop over the seeds, in small groups, is parallelized with OpenMP;
+! everything touched inside it is read-only shared data, the outputs of these
+! seeds, or the thread's own `work_t`, so no explicit locking is needed.
+!
+! This file holds the tracking logic and the refinement of the score peak.
+! template.f90 reads and screens the templates, scoring.f90 computes the scores
+! for one seed, and shared.f90 for many neighboring seeds at once.
 !
 ! Index convention: this module is entirely 1-based (Fortran-native), mirroring
 ! VTTrac.jl's 1-based (Julia-native) indexing. The 0-based <-> 1-based
@@ -15,16 +21,24 @@
 ! Memory layout: `z` is declared `z(nx,ny,nt)` so that a NumPy C-order
 ! `(nt,ny,nx)` array and this Fortran array alias the same bytes with no
 ! transpose/copy (x, the innermost sliding-window scan direction, is
-! contiguous in memory either way).
+! contiguous in memory either way). The outputs `(n, nsteps+1)` likewise are
+! `(nsteps+1, n)` for NumPy.
 module pyvttrac_core
-  use, intrinsic :: iso_fortran_env, only: sp => real32, dp => real64
-  use, intrinsic :: ieee_arithmetic, only: ieee_is_nan
+  use, intrinsic :: iso_fortran_env, only: sp => real32, dp => real64, int64
+  use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan, ieee_is_nan
+  use pyvttrac_template
+  use pyvttrac_scoring
+  use pyvttrac_shared
 #ifdef _OPENMP
   use omp_lib
 #endif
   implicit none
   private
   public :: track
+
+  ! With fewer seeds than this, only the tracking itself runs in parallel: for
+  ! small loops, waiting for all threads takes longer than the work.
+  integer, parameter :: MANY = 50000
 
   ! status codes (must match pyvttrac.status.Status)
   integer, parameter :: ST_OK = 0
@@ -39,8 +53,25 @@ module pyvttrac_core
   integer, parameter :: ST_VELOCITY_CHANGE_TOO_LARGE = 9
   integer, parameter :: ST_SCORE_MARGIN_TOO_SMALL = 10
 
-  integer, parameter :: METHOD_XCOR = 0
-  integer, parameter :: METHOD_NCOV = 1
+  ! Dense seeds are grouped by tiles of the image of TILE_SIZE**2 pixels, and at
+  ! most SHARE_MAX of them are tracked together. Which seeds these are affects the
+  ! rounding of their scores, so it must not depend on the number of threads.
+  integer, parameter :: TILE_SIZE = 32, SHARE_MAX = 1024
+
+  !> What one thread works on. Kept on the heap: large templates or search
+  !> radii would not fit on a thread's stack.
+  type :: work_t
+    type(region_t) :: r
+    real(sp), allocatable :: tmpl(:, :)      ! template
+    real(sp), allocatable :: vis(:, :)       ! 1 = visible, 0 = masked
+    real(sp), allocatable :: xd(:, :)        ! template minus its mean
+    real(sp), allocatable :: tdiag(:, :), vdiag(:, :)   ! template and visibility read for the diagnostics only
+    integer :: seed = 0                      ! the seed that `tmpl` belongs to
+    real(sp) :: lo, hi                       ! smallest and largest value of its visible pixels
+    integer :: ex                            ! `tmpl` was multiplied by 2**ex, see `scaling`
+    type(shared_t) :: s                      ! for groups of dense seeds
+    integer, allocatable :: live(:)          ! seeds of the group that are still tracked
+  end type work_t
 
 contains
 
@@ -49,8 +80,8 @@ contains
   !===========================================================================
   subroutine track( &
        z, nx, ny, nt, t, &
-       use_zmiss, zmiss, &
-       use_mask, visible, min_samples, &
+       zmiss, &
+       use_mask, masked, mx, my, mt, min_samples, &
        nsx, nsy, ixhw, iyhw, &
        itstep, nsteps, &
        n, tid0, x0, y0, vx0, vy0, &
@@ -58,7 +89,7 @@ contains
        sth0, sth1, use_vch, vxch, vych, use_peak_th, peak_th, use_cth, cth, &
        use_mth, mth, &
        fixed_template, &
-       fmiss, imiss, nthreads, &
+       nthreads, &
        cnt, status, tid, xo, yo, vxo, vyo, score, &
        want_zss, zss, want_scr, scr_ary)
 
@@ -66,14 +97,15 @@ contains
     integer, intent(in) :: nx, ny, nt
     real(sp), intent(in) :: z(nx, ny, nt)
     real(dp), intent(in) :: t(nt)
-    logical, intent(in) :: use_zmiss
-    real(sp), intent(in) :: zmiss
+    real(sp), intent(in) :: zmiss          ! stands for a missing pixel, as do NaN and infinity; NaN if not declared
     logical, intent(in) :: use_mask
-    logical, intent(in) :: visible(nx, ny, nt)
+    integer, intent(in) :: mx, my, mt      ! nx, ny, nt; all 1 if use_mask is false
+    integer(1), intent(in) :: masked(mx, my, mt)
     integer, intent(in) :: min_samples
 
     ! -- template / search geometry -----------------------------------------
-    integer, intent(in) :: nsx, nsy, ixhw, iyhw
+    integer, intent(in) :: nsx, nsy
+    integer, intent(in) :: ixhw(nt), iyhw(nt)   ! search radius for a step from each frame; at least 1
 
     ! -- time stepping -------------------------------------------------------
     integer, intent(in) :: itstep, nsteps
@@ -99,38 +131,30 @@ contains
     real(sp), intent(in) :: mth
     logical, intent(in) :: fixed_template
 
-    ! -- missing-value sentinels & threading ------------------------------------
-    real(dp), intent(in) :: fmiss
-    integer, intent(in) :: imiss
+    ! -- threading --------------------------------------------------------------
     integer, intent(in) :: nthreads
 
-    ! -- outputs ----------------------------------------------------------------
+    ! -- outputs (not reached: NaN, and 0 for tid) --------------------------------
     integer, intent(out) :: cnt(n)
     integer, intent(out) :: status(n)
-    integer, intent(out) :: tid(nsteps + 1, n)
-    real(dp), intent(out) :: xo(nsteps + 1, n), yo(nsteps + 1, n)
-    real(dp), intent(out) :: vxo(nsteps, n), vyo(nsteps, n)
-    real(dp), intent(out) :: score(nsteps, n)
+    integer, intent(out) :: tid(n, nsteps + 1)
+    real(dp), intent(out) :: xo(n, nsteps + 1), yo(n, nsteps + 1)
+    real(dp), intent(out) :: vxo(n, nsteps), vyo(n, nsteps)
+    real(dp), intent(out) :: score(n, nsteps)
 
-    ! -- optional diagnostics -----------------------------------------------------
+    ! -- optional diagnostics (what is not reached remains as it is) ----------------
     logical, intent(in) :: want_zss, want_scr
     real(sp), intent(inout) :: zss(:, :, :, :)      ! (nsx,nsy,nsteps+1,n) if want_zss
-    real(sp), intent(inout) :: scr_ary(:, :, :, :)  ! (2ixhw+1,2iyhw+1,nsteps,n) if want_scr
+    real(sp), intent(inout) :: scr_ary(:, :, :, :)  ! (2*rx+1,2*ry+1,nsteps,n) if want_scr, for a radius up to (rx, ry)
 
-    ! -- locals (thread-private via OpenMP `private` clause below) --------------
-    integer :: m, j, tidf, tidl, kc, lc
-    real(dp) :: xcur, ycur, vxg, vyg, dtt, xw, yw, vxw, vyw
-    real(dp) :: kpi_r, lpi_r, peak_r, margin_r, sth
-    real(sp) :: fmiss_sp
-    real(sp) :: tmpl(nsx, nsy), xd(nsx, nsy), sigx
-    logical :: vis_tmpl(nsx, nsy)
-    real(sp) :: scr(2 * ixhw + 1, 2 * iyhw + 1)
-    real(sp) :: tmpl_diag(nsx, nsy)
-    logical :: ok, need_read, peak_failed, vchange_failed
-    integer :: nvis
-    integer :: nthr
-
-    fmiss_sp = real(fmiss, sp)
+    ! -- locals -----------------------------------------------------------------
+    type(work_t), allocatable :: work(:)   ! one per thread
+    integer, allocatable :: order(:)       ! the seeds, group by group
+    integer, allocatable :: first(:)       ! where in `order` each group begins (and the last one ends)
+    real(dp) :: missing
+    integer, parameter :: BLOCK = 4096     ! seeds initialized at a time
+    integer :: g, nthr, ith, nmax, m1, m2, j
+    integer :: nk, nl                      ! number of windows in the largest search region
 
     ! Resolved locally rather than via omp_set_num_threads(), which would
     ! mutate process-wide OpenMP state and leak into unrelated track() calls
@@ -144,655 +168,518 @@ contains
     else
       nthr = omp_get_max_threads()
     end if
+    nthr = max(1, min(nthr, n))            ! starting idle threads takes time, too
 #endif
 
+    missing = ieee_value(missing, ieee_quiet_nan)
+    ! (one that is larger than the image is never searched)
+    nk = 1 + 2 * max(1, maxval(ixhw, 2 * ixhw + nsx <= nx .and. 2 * iyhw + nsy <= ny))
+    nl = 1 + 2 * max(1, maxval(iyhw, 2 * ixhw + nsx <= nx .and. 2 * iyhw + nsy <= ny))
+
     ! -- initial record (unconditional, mirrors VTTrac.jl do_tracking) ----------
-    do m = 1, n
+    !$omp parallel do default(shared) num_threads(nthr) private(g, m1, m2, j) schedule(static) if (n > MANY)
+    do g = 0, (n - 1) / BLOCK
+      m1 = g * BLOCK + 1; m2 = min(n, m1 + BLOCK - 1)
       if (subgrid) then
-        xo(1, m) = x0(m)
-        yo(1, m) = y0(m)
+        xo(m1:m2, 1) = x0(m1:m2)
+        yo(m1:m2, 1) = y0(m1:m2)
       else
-        xo(1, m) = real(nint(x0(m)), dp)
-        yo(1, m) = real(nint(y0(m)), dp)
+        xo(m1:m2, 1) = anint(x0(m1:m2))
+        yo(m1:m2, 1) = anint(y0(m1:m2))
       end if
-      tid(1, m) = tid0(m)
-      cnt(m) = 0
-      status(m) = ST_OK
-    end do
-    xo(2:nsteps + 1, :) = fmiss
-    yo(2:nsteps + 1, :) = fmiss
-    tid(2:nsteps + 1, :) = imiss
-    vxo = fmiss; vyo = fmiss; score = fmiss
-
-    !$omp parallel do default(none) schedule(dynamic) num_threads(nthr) &
-    !$omp   shared(z, nx, ny, nt, t, use_zmiss, zmiss, use_mask, visible, min_samples, &
-    !$omp          nsx, nsy, ixhw, iyhw, itstep, nsteps, n, tid0, vx0, vy0, &
-    !$omp          method, subgrid, subgrid_gaus, sth0, sth1, use_vch, vxch, vych, &
-    !$omp          use_peak_th, peak_th, use_cth, cth, use_mth, mth, fixed_template, imiss, fmiss, &
-    !$omp          fmiss_sp, cnt, status, tid, xo, yo, vxo, vyo, score, &
-    !$omp          want_zss, zss, want_scr, scr_ary) &
-    !$omp   private(m, j, tidf, tidl, kc, lc, xcur, ycur, vxg, vyg, dtt, xw, yw, &
-    !$omp           vxw, vyw, kpi_r, lpi_r, peak_r, margin_r, sth, tmpl, xd, sigx, vis_tmpl, &
-    !$omp           scr, tmpl_diag, ok, need_read, peak_failed, vchange_failed, nvis)
-    do m = 1, n
+      tid(m1:m2, 1) = tid0(m1:m2)
+      cnt(m1:m2) = 0
+      status(m1:m2) = ST_OK
       do j = 1, nsteps
-        if (status(m) /= ST_OK) exit
-
-        xcur = xo(j, m)
-        ycur = yo(j, m)
-        tidf = tid0(m) + (j - 1) * itstep
-        tidl = tidf + itstep
-
-        if (tidf < 1 .or. tidf > nt) then
-          status(m) = ST_TID_START_OUT_OF_RANGE
-          exit
-        end if
-
-        need_read = (j == 1 .or. .not. fixed_template)
-        if (need_read) then
-          if (use_mask) then
-            call read_template_visible(z, nx, ny, nt, visible, nsx, nsy, tidf, &
-                 xcur, ycur, use_zmiss, zmiss, tmpl, vis_tmpl, ok)
-            if (ok) then
-              nvis = count(vis_tmpl)
-              if (nvis < min_samples) ok = .false.
-            end if
-          else
-            call read_template(z, nx, ny, nt, nsx, nsy, tidf, xcur, ycur, &
-                 use_zmiss, zmiss, tmpl, ok)
-          end if
-          if (.not. ok) then
-            status(m) = ST_TEMPLATE_READ_FAILED
-            exit
-          end if
-        end if
-
-        if (use_cth) then
-          if (maxval(tmpl) - minval(tmpl) < cth) then
-            status(m) = ST_LOW_CONTRAST
-            exit
-          end if
-        end if
-
-        if (use_peak_th) then
-          call chk_peak_inside(tmpl, nsx, nsy, peak_th, peak_failed)
-          if (peak_failed) then
-            status(m) = ST_PEAK_NOT_INSIDE_TEMPLATE
-            exit
-          end if
-        end if
-
-        if (want_zss) then
-          if (need_read) then
-            zss(:, :, j, m) = tmpl
-          else
-            call read_template(z, nx, ny, nt, nsx, nsy, tidf, xcur, ycur, &
-                 use_zmiss, zmiss, tmpl_diag, ok)
-            if (.not. ok) then
-              status(m) = ST_TEMPLATE_READ_FAILED
-              exit
-            end if
-            zss(:, :, j, m) = tmpl_diag
-          end if
-        end if
-
-        if (tidl < 1 .or. tidl > nt) then
-          status(m) = ST_TID_END_OUT_OF_RANGE
-          exit
-        end if
-        dtt = t(tidl) - t(tidf)
-
-        if (j == 1) then
-          vxg = vx0(m)
-          vyg = vy0(m)
-        else
-          vxg = vxo(j - 1, m)
-          vyg = vyo(j - 1, m)
-        end if
-        kc = nint(xcur + vxg * dtt)
-        lc = nint(ycur + vyg * dtt)
-
-        if (use_mask) then
-          call sliding_score_masked(z, nx, ny, nt, visible, nsx, nsy, tmpl, vis_tmpl, &
-               tidl, method, kc - ixhw, kc + ixhw, lc - iyhw, lc + iyhw, &
-               use_zmiss, zmiss, min_samples, fmiss_sp, scr, ok)
-        else
-          call demean(tmpl, nsx, nsy, xd, sigx)
-          call sliding_score(z, nx, ny, nt, nsx, nsy, xd, sigx, tidl, method, &
-               kc - ixhw, kc + ixhw, lc - iyhw, lc + iyhw, &
-               use_zmiss, zmiss, fmiss_sp, scr, ok)
-        end if
-
-        if (.not. ok) then
-          status(m) = ST_SCORE_COMPUTATION_FAILED
-          exit
-        end if
-
-        if (want_scr) scr_ary(:, :, j, m) = scr
-
-        call find_score_peak(scr, 2 * ixhw + 1, 2 * iyhw + 1, subgrid, subgrid_gaus, &
-             kpi_r, lpi_r, peak_r, margin_r, ok)
-        if (.not. ok) then
-          status(m) = ST_PEAK_NOT_FOUND
-          exit
-        end if
-
-        ! Ridge screening: on quasi-1-D texture (streaks, wave striations) the
-        ! score surface is a ridge running to the edge of the search window;
-        ! the along-ridge displacement is then ill-determined even though the
-        ! peak itself is high. Require the interior peak to stand above the
-        ! best boundary score by a margin, in score units.
-        if (use_mth) then
-          if (margin_r < real(mth, dp)) then
-            status(m) = ST_SCORE_MARGIN_TOO_SMALL
-            exit
-          end if
-        end if
-
-        if (j == 1) then
-          sth = sth0
-        else
-          sth = sth1
-        end if
-        if (peak_r < sth) then
-          status(m) = ST_SCORE_BELOW_THRESHOLD
-          exit
-        end if
-
-        xw = kpi_r + real(kc, dp) - 1.0_dp - real(ixhw, dp)
-        yw = lpi_r + real(lc, dp) - 1.0_dp - real(iyhw, dp)
-        vxw = (xw - xo(j, m)) / dtt
-        vyw = (yw - yo(j, m)) / dtt
-
-        if (use_vch .and. j > 1) then
-          vchange_failed = (abs(vxw - vxo(j - 1, m)) > vxch .or. abs(vyw - vyo(j - 1, m)) > vych)
-          if (vchange_failed) then
-            if (j == 2) then
-              cnt(m) = 0
-              tid(2, m) = imiss
-              xo(2, m) = fmiss
-              yo(2, m) = fmiss
-              vxo(1, m) = fmiss
-              vyo(1, m) = fmiss
-              score(1, m) = fmiss
-            end if
-            status(m) = ST_VELOCITY_CHANGE_TOO_LARGE
-            exit
-          end if
-        end if
-
-        cnt(m) = j + 1
-        tid(j + 1, m) = tidl
-        xo(j + 1, m) = xw
-        yo(j + 1, m) = yw
-        vxo(j, m) = vxw
-        vyo(j, m) = vyw
-        score(j, m) = peak_r
-
-        if (want_zss .and. j == nsteps) then
-          call read_template(z, nx, ny, nt, nsx, nsy, tidl, xw, yw, &
-               use_zmiss, zmiss, tmpl_diag, ok)
-          if (.not. ok) then
-            status(m) = ST_TEMPLATE_READ_FAILED
-            exit
-          end if
-          zss(:, :, j + 1, m) = tmpl_diag
-        end if
+        xo(m1:m2, j + 1) = missing
+        yo(m1:m2, j + 1) = missing
+        tid(m1:m2, j + 1) = 0
+        vxo(m1:m2, j) = missing; vyo(m1:m2, j) = missing; score(m1:m2, j) = missing
       end do
     end do
     !$omp end parallel do
+
+    call make_groups(n, tid0, x0, y0, nx, ny, nt, nsx, nsy, nk, nl, nthr, &
+                     method == METHOD_XCOR, order, first, nmax)
+    allocate (work(nthr))
+    !$omp parallel default(none) num_threads(nthr) private(g, ith) &
+    !$omp   shared(work, nsx, nsy, nk, nl, use_mask, order, first, nmax)
+    ith = 1
+#ifdef _OPENMP
+    ith = omp_get_thread_num() + 1
+#endif
+    call work_init(work(ith), nsx, nsy, nk, nl, use_mask, nmax)
+    !$omp do schedule(dynamic)
+    do g = 1, size(first) - 1
+      call track_group(first(g + 1) - first(g), order(first(g)), work(ith))
+    end do
+    !$omp end do
+    !$omp end parallel
+
+  contains
+
+    !> Track a group of seeds: one after the other, or, if they are dense, all
+    !> together step by step.
+    subroutine track_group(ng, seeds, w)
+      integer, intent(in) :: ng, seeds(ng)
+      type(work_t), intent(inout) :: w
+      integer :: i, j, live
+
+      if (ng > nmax) then
+        do i = 1, ng
+          do j = 1, nsteps
+            if (status(seeds(i)) /= ST_OK) exit
+            call advance(seeds(i), j, w, 0)
+          end do
+        end do
+        return
+      end if
+      do j = 1, nsteps
+        live = 0
+        do i = 1, ng
+          if (status(seeds(i)) /= ST_OK) cycle
+          live = live + 1; w%live(live) = seeds(i)
+        end do
+        if (live == 0) return
+        call share_scores(live, w%live, j, w%r, w%s)
+        do i = 1, live
+          call advance(w%live(i), j, w, merge(i, 0, w%s%on(i)))
+        end do
+      end do
+    end subroutine track_group
+
+    !> Find the score peaks for step `j` of the seeds `live`, or of some of them.
+    subroutine share_scores(nlive, live, j, r, s)
+      integer, intent(in) :: nlive, live(nlive), j
+      type(region_t), intent(inout) :: r
+      type(shared_t), intent(inout) :: s
+      integer :: i, m, tidf, tidl, tidt, kc, lc, i1, i2, k1, k2
+
+      s%on(1:nlive) = .false.
+      tidf = tid0(live(1)) + (j - 1) * itstep
+      tidl = tidf + itstep
+      if (tidf < 1 .or. tidf > nt .or. tidl < 1 .or. tidl > nt) return
+      call region_resize(r, 2 * ixhw(tidf) + 1, 2 * iyhw(tidf) + 1)
+      call shared_resize(s, r%nk, r%nl)
+      do i = 1, nlive
+        m = live(i)
+        if (tid0(m) /= tid0(live(1))) cycle            ! only possible in tile 0
+        call find_template(m, j, tidt, s%p(i))
+        call find_region(m, j, t(tidl) - t(tidf), kc, lc)
+        kc = kc - ixhw(tidf); lc = lc - iyhw(tidf)     ! the first window
+        s%qx(i) = kc - nsx / 2; s%qy(i) = lc - nsy / 2
+        s%on(i) = template_fits(s%p(i), nsx, nsy, nx, ny) .and. region_fits(r, nx, ny, kc, lc)
+        if (.not. (s%on(i) .and. use_mask)) cycle
+        call template_area(s%p(i), nsx, nsy, i1, i2, k1, k2)
+        s%on(i) = .not. has_masked(masked(1, 1, tidt), nx, ny, i1, i2, k1, k2) .and. &
+                  region_visible(r, masked(1, 1, tidl), nx, ny, kc, lc)
+      end do
+      call shared_plan(s, nlive, TILE_SIZE)
+      if (.not. any(s%on(1:nlive))) return
+      tidt = merge(tid0(live(1)), tidf, fixed_template)
+      call shared_peaks(s, nlive, z(1, 1, tidt), z(1, 1, tidl), nx, ny, zmiss, use_mth)
+    end subroutine share_scores
+
+    !> Frame and place of the template of seed `m` for the step from record `j`.
+    subroutine find_template(m, j, tidt, p)
+      integer, intent(in) :: m, j
+      integer, intent(out) :: tidt
+      type(place_t), intent(out) :: p
+      integer :: jt
+      jt = merge(1, j, fixed_template)
+      tidt = tid0(m) + (jt - 1) * itstep
+      p = place(xo(m, jt), yo(m, jt), nsx, nsy)
+    end subroutine find_template
+
+    !> Center of its search region.
+    subroutine find_region(m, j, dtt, kc, lc)
+      integer, intent(in) :: m, j
+      real(dp), intent(in) :: dtt
+      integer, intent(out) :: kc, lc
+      if (j == 1) then
+        kc = nearest_int(xo(m, j) + vx0(m) * dtt)
+        lc = nearest_int(yo(m, j) + vy0(m) * dtt)
+      else
+        kc = nearest_int(xo(m, j) + vxo(m, j - 1) * dtt)
+        lc = nearest_int(yo(m, j) + vyo(m, j - 1) * dtt)
+      end if
+    end subroutine find_region
+
+    !> Track seed `m` from record `j` to record `j + 1`, or set its status. If
+    !> `is` is not 0, w%s holds its score peak as number `is`.
+    subroutine advance(m, j, w, is)
+      integer, intent(in) :: m, j, is
+      type(work_t), intent(inout) :: w
+      type(place_t) :: p
+      type(peak_t) :: peak
+      integer :: tidf, tidl, tidt, kc, lc, i, l
+      real(dp) :: xcur, ycur, dtt, xw, yw, vxw, vyw
+      real(dp) :: kpi_r, lpi_r, best
+      logical :: ok, need_read, vchange_failed
+
+      xcur = xo(m, j)
+      ycur = yo(m, j)
+      tidf = tid0(m) + (j - 1) * itstep
+      tidl = tidf + itstep
+
+      if (tidf < 1 .or. tidf > nt) then
+        status(m) = ST_TID_START_OUT_OF_RANGE
+        return
+      end if
+
+      need_read = .not. (fixed_template .and. w%seed == m)
+      if (is > 0) need_read = need_read .and. (use_cth .or. use_peak_th .or. use_mask .or. want_zss .or. want_scr)
+      if (need_read) then
+        w%seed = 0
+        call find_template(m, j, tidt, p)
+        call read_patch(tidt, p, w%tmpl, w%vis, ok)
+        if (ok .and. use_mask) ok = nint(sum(w%vis)) >= min_samples
+        if (.not. ok) then
+          status(m) = ST_TEMPLATE_READ_FAILED
+          return
+        end if
+        w%seed = m; w%ex = 0
+        if (use_mask) then
+          w%lo = minval(w%tmpl, w%vis > 0.0_sp); w%hi = maxval(w%tmpl, w%vis > 0.0_sp)
+        else
+          call value_range(w%tmpl, nsx * nsy, w%lo, w%hi)
+        end if
+
+        ! Nothing correlates with a constant template. (Its computed variance is
+        ! a rounding error above zero, though, and would give arbitrary scores.)
+        ok = .not. is_constant(w%lo, w%hi)
+        if (use_cth) ok = ok .and. .not. w%hi - w%lo < cth
+        if (.not. ok) then
+          status(m) = ST_LOW_CONTRAST
+          return
+        end if
+        if (use_peak_th) then
+          if (.not. peak_inside(w%tmpl, w%vis, nsx, nsy, peak_th)) then
+            status(m) = ST_PEAK_NOT_INSIDE_TEMPLATE
+            return
+          end if
+        end if
+      end if
+
+      if (want_zss) then
+        if (j == 1 .or. .not. fixed_template) then
+          zss(:, :, j, m) = w%tmpl
+        else
+          p = place(xcur, ycur, nsx, nsy)
+          call read_patch(tidf, p, w%tdiag, w%vdiag, ok)
+          if (.not. ok) then
+            status(m) = ST_TEMPLATE_READ_FAILED
+            return
+          end if
+          zss(:, :, j, m) = w%tdiag
+        end if
+      end if
+
+      if (tidl < 1 .or. tidl > nt) then
+        status(m) = ST_TID_END_OUT_OF_RANGE
+        return
+      end if
+      dtt = t(tidl) - t(tidf)
+
+      call find_region(m, j, dtt, kc, lc)
+
+      call region_resize(w%r, 2 * ixhw(tidf) + 1, 2 * iyhw(tidf) + 1)
+      if (is == 0 .or. want_scr) then
+        call score_region(w, tidl, kc - ixhw(tidf), lc - iyhw(tidf), ok)
+        if (.not. ok) then
+          status(m) = ST_SCORE_COMPUTATION_FAILED
+          return
+        end if
+        if (want_scr) then
+          i = size(scr_ary, 1) / 2 - ixhw(tidf); l = size(scr_ary, 2) / 2 - iyhw(tidf)
+          scr_ary(i + 1:i + w%r%nk, l + 1:l + w%r%nl, j, m) = w%r%scr(1:w%r%nk, 1:w%r%nl)
+        end if
+      end if
+      if (is > 0) then
+        peak = w%s%peak(is)            ! even if there are scores: diagnostics must not affect the results
+      else
+        call region_peak(w%r, use_mth, peak)
+      end if
+
+      call refine_peak(peak, w%r%nk, w%r%nl, subgrid, subgrid_gaus, kpi_r, lpi_r, ok)
+      if (.not. ok) then
+        status(m) = ST_PEAK_NOT_FOUND
+        return
+      end if
+
+      ! Ridge screening: on quasi-1-D texture (streaks, wave striations) the
+      ! score surface is a ridge running to the edge of the search window;
+      ! the along-ridge displacement is then ill-determined even though the
+      ! peak itself is high. Require the interior peak to stand above the
+      ! best boundary score by a margin, in score units. (The subgrid
+      ! refinement does not enter, so this is a property of the raw score
+      ! surface; a boundary without any score cannot veto the peak.)
+      if (use_mth) then
+        if (peak%c - peak%edge < real(mth, dp)) then
+          status(m) = ST_SCORE_MARGIN_TOO_SMALL
+          return
+        end if
+      end if
+
+      ! The score is that of the best window. (VTTrac.jl v2.0.0 takes the height
+      ! of the fitted peak instead, which is no correlation: it is often above 1.)
+      ! Rounding errors must not lift a correlation above 1 either.
+      best = peak%c
+      if (method == METHOD_XCOR) best = min(best, 1.0_dp)
+      if (best < merge(sth0, sth1, j == 1)) then
+        status(m) = ST_SCORE_BELOW_THRESHOLD
+        return
+      end if
+
+      xw = kpi_r + real(kc, dp) - 1.0_dp - real(ixhw(tidf), dp)
+      yw = lpi_r + real(lc, dp) - 1.0_dp - real(iyhw(tidf), dp)
+      vxw = (xw - xcur) / dtt
+      vyw = (yw - ycur) / dtt
+
+      if (use_vch .and. j > 1) then
+        vchange_failed = (abs(vxw - vxo(m, j - 1)) > vxch .or. abs(vyw - vyo(m, j - 1)) > vych)
+        if (vchange_failed) then
+          if (j == 2) then
+            cnt(m) = 0
+            tid(m, 2) = 0
+            xo(m, 2) = missing
+            yo(m, 2) = missing
+            vxo(m, 1) = missing
+            vyo(m, 1) = missing
+            score(m, 1) = missing
+          end if
+          status(m) = ST_VELOCITY_CHANGE_TOO_LARGE
+          return
+        end if
+      end if
+
+      cnt(m) = j + 1
+      tid(m, j + 1) = tidl
+      xo(m, j + 1) = xw
+      yo(m, j + 1) = yw
+      vxo(m, j) = vxw
+      vyo(m, j) = vyw
+      score(m, j) = best
+
+      if (want_zss .and. j == nsteps) then
+        p = place(xw, yw, nsx, nsy)
+        call read_patch(tidl, p, w%tdiag, w%vdiag, ok)
+        if (.not. ok) then
+          status(m) = ST_TEMPLATE_READ_FAILED
+          return
+        end if
+        zss(:, :, j + 1, m) = w%tdiag
+      end if
+    end subroutine advance
+
+    !> Read a template from frame `tid`, and with a mask which of its pixels are visible.
+    subroutine read_patch(tid, p, tmpl, vis, ok)
+      integer, intent(in) :: tid
+      type(place_t), intent(in) :: p
+      real(sp), intent(out) :: tmpl(nsx, nsy)
+      real(sp), intent(inout) :: vis(nsx, nsy)
+      logical, intent(out) :: ok
+      call read_template(z(1, 1, tid), nx, ny, nsx, nsy, p, zmiss, tmpl, ok)
+      if (ok .and. use_mask) call mask_template(z(1, 1, tid), masked(1, 1, tid), nx, ny, nsx, nsy, p, tmpl, vis)
+    end subroutine read_patch
+
+    !> Score the template w%tmpl against all windows of a search region.
+    subroutine score_region(w, tidl, k0, l0, ok)
+      type(work_t), intent(inout) :: w
+      integer, intent(in) :: tidl, k0, l0
+      logical, intent(out) :: ok
+      real(sp) :: sigx
+      integer :: e
+      logical :: visible
+
+      associate (r => w%r)
+        call region_load(r, z(1, 1, tidl), nx, ny, k0, l0, zmiss, ok)
+        if (.not. ok) return
+        visible = .true.
+        if (use_mask) then
+          visible = all(w%vis > 0.0_sp) .and. region_visible(r, masked(1, 1, tidl), nx, ny, k0, l0)
+          if (.not. visible) call region_load_mask(r, masked(1, 1, tidl), nx, ny, k0, l0)
+        end if
+
+        call region_scale(r)
+        e = scaling(max(abs(w%lo), abs(w%hi)))
+        if (e /= 0) then                    ! once for each template: afterwards e is 0
+          w%tmpl = scale(w%tmpl, e); w%lo = scale(w%lo, e); w%hi = scale(w%hi, e)
+          w%ex = e
+        end if
+        if (visible) then
+          call demean(w%tmpl, nsx, nsy, w%xd, sigx)
+          call score_all(r, w%xd, sigx, method)
+        else
+          call score_all_masked(r, w%tmpl, w%vis, method, min_samples, ok)
+        end if
+        if (method == METHOD_NCOV .and. r%ex /= w%ex) r%scr = scale(r%scr, w%ex - r%ex)
+      end associate
+    end subroutine score_region
   end subroutine track
 
-  !===========================================================================
-  ! Template read-out (bilinearly interpolated at possibly non-integer x,y),
-  ! with bounds and (optional) missing-value checking. Mirrors
-  ! VTTrac.jl's get_zsub_subgrid + get_zsub_view.
-  !===========================================================================
-  subroutine read_template(z, nx, ny, nt, nsx, nsy, tid, xc, yc, use_zmiss, zmiss, tmpl, ok)
-    integer, intent(in) :: nx, ny, nt, nsx, nsy, tid
-    real(sp), intent(in) :: z(nx, ny, nt)
-    real(dp), intent(in) :: xc, yc
-    logical, intent(in) :: use_zmiss
-    real(sp), intent(in) :: zmiss
-    real(sp), intent(out) :: tmpl(nsx, nsy)
-    logical, intent(out) :: ok
-
-    integer :: xi, yi, x0i, y0i, i, k, isx, isy
-    real(sp) :: dx0, dx1, dy0, dy1
-    real(dp) :: ddx, ddy
-
-    xi = nint(xc); yi = nint(yc)
-    ddx = xc - real(xi, dp); ddy = yc - real(yi, dp)
-    isx = 0; if (ddx > 0.0_dp) isx = 1; if (ddx < 0.0_dp) isx = -1
-    isy = 0; if (ddy > 0.0_dp) isy = 1; if (ddy < 0.0_dp) isy = -1
-    dx0 = real(abs(ddx), sp); dx1 = 1.0_sp - dx0
-    dy0 = real(abs(ddy), sp); dy1 = 1.0_sp - dy0
-
-    x0i = xi - nsx / 2
-    y0i = yi - nsy / 2
-    ok = .not. (x0i + min(0, isx) < 1 .or. x0i + nsx - 1 + abs(isx) > nx .or. &
-                y0i + min(0, isy) < 1 .or. y0i + nsy - 1 + abs(isy) > ny)
-    if (.not. ok) return
-
-    if (use_zmiss) then
-      if (any(z(x0i:x0i + nsx - 1 + abs(isx), y0i:y0i + nsy - 1 + abs(isy), tid) == zmiss)) then
-        ok = .false.
-        return
-      end if
-    end if
-
-    if (isx == 0 .and. isy == 0) then
-      tmpl = z(x0i:x0i + nsx - 1, y0i:y0i + nsy - 1, tid)
-    else
-      do k = 1, nsy
-        do i = 1, nsx
-          tmpl(i, k) = dx1 * dy1 * z(x0i + i - 1,      y0i + k - 1,      tid) &
-                     + dx0 * dy1 * z(x0i + i - 1 + isx, y0i + k - 1,      tid) &
-                     + dx1 * dy0 * z(x0i + i - 1,       y0i + k - 1 + isy, tid) &
-                     + dx0 * dy0 * z(x0i + i - 1 + isx, y0i + k - 1 + isy, tid)
-        end do
-      end do
-    end if
-  end subroutine read_template
-
-  !===========================================================================
-  ! As read_template, but also bilinearly combines + rounds a `visible` mask
-  ! (0/1 weighted average, rounded with ties away from zero, then thresholded).
-  ! Mirrors VTTrac.jl's get_zsub_visible_subgrid.
-  !===========================================================================
-  subroutine read_template_visible(z, nx, ny, nt, visible, nsx, nsy, tid, xc, yc, &
-       use_zmiss, zmiss, tmpl, vis, ok)
-    integer, intent(in) :: nx, ny, nt, nsx, nsy, tid
-    real(sp), intent(in) :: z(nx, ny, nt)
-    logical, intent(in) :: visible(nx, ny, nt)
-    real(dp), intent(in) :: xc, yc
-    logical, intent(in) :: use_zmiss
-    real(sp), intent(in) :: zmiss
-    real(sp), intent(out) :: tmpl(nsx, nsy)
-    logical, intent(out) :: vis(nsx, nsy)
-    logical, intent(out) :: ok
-
-    integer :: xi, yi, x0i, y0i, i, k, isx, isy
-    real(sp) :: dx0, dx1, dy0, dy1, vsum
-    real(dp) :: ddx, ddy
-
-    xi = nint(xc); yi = nint(yc)
-    ddx = xc - real(xi, dp); ddy = yc - real(yi, dp)
-    isx = 0; if (ddx > 0.0_dp) isx = 1; if (ddx < 0.0_dp) isx = -1
-    isy = 0; if (ddy > 0.0_dp) isy = 1; if (ddy < 0.0_dp) isy = -1
-    dx0 = real(abs(ddx), sp); dx1 = 1.0_sp - dx0
-    dy0 = real(abs(ddy), sp); dy1 = 1.0_sp - dy0
-
-    x0i = xi - nsx / 2
-    y0i = yi - nsy / 2
-    ok = .not. (x0i + min(0, isx) < 1 .or. x0i + nsx - 1 + abs(isx) > nx .or. &
-                y0i + min(0, isy) < 1 .or. y0i + nsy - 1 + abs(isy) > ny)
-    if (.not. ok) return
-
-    if (use_zmiss) then
-      if (any(z(x0i:x0i + nsx - 1 + abs(isx), y0i:y0i + nsy - 1 + abs(isy), tid) == zmiss)) then
-        ok = .false.
-        return
-      end if
-    end if
-
-    if (isx == 0 .and. isy == 0) then
-      tmpl = z(x0i:x0i + nsx - 1, y0i:y0i + nsy - 1, tid)
-      vis = visible(x0i:x0i + nsx - 1, y0i:y0i + nsy - 1, tid)
-    else
-      do k = 1, nsy
-        do i = 1, nsx
-          tmpl(i, k) = dx1 * dy1 * z(x0i + i - 1,      y0i + k - 1,      tid) &
-                     + dx0 * dy1 * z(x0i + i - 1 + isx, y0i + k - 1,      tid) &
-                     + dx1 * dy0 * z(x0i + i - 1,       y0i + k - 1 + isy, tid) &
-                     + dx0 * dy0 * z(x0i + i - 1 + isx, y0i + k - 1 + isy, tid)
-
-          vsum = 0.0_sp
-          if (visible(x0i + i - 1,      y0i + k - 1,      tid)) vsum = vsum + dx1 * dy1
-          if (visible(x0i + i - 1 + isx, y0i + k - 1,      tid)) vsum = vsum + dx0 * dy1
-          if (visible(x0i + i - 1,      y0i + k - 1 + isy, tid)) vsum = vsum + dx1 * dy0
-          if (visible(x0i + i - 1 + isx, y0i + k - 1 + isy, tid)) vsum = vsum + dx0 * dy0
-          vis(i, k) = nint(vsum) /= 0
-        end do
-      end do
-    end if
-    ok = any(vis)
-  end subroutine read_template_visible
-
-  !===========================================================================
-  ! Demean a template and its (population, uncorrected) standard deviation.
-  !===========================================================================
-  pure subroutine demean(tmpl, nsx, nsy, xd, sigx)
+  subroutine work_init(w, nsx, nsy, nk, nl, use_mask, nmax)
+    type(work_t), intent(inout) :: w
     integer, intent(in) :: nsx, nsy
-    real(sp), intent(in) :: tmpl(nsx, nsy)
-    real(sp), intent(out) :: xd(nsx, nsy), sigx
-    real(sp) :: xm, s
-    xm = sum(tmpl) / real(nsx * nsy, sp)
-    xd = tmpl - xm
-    s = sum(xd * xd) / real(nsx * nsy, sp)
-    sigx = sqrt(s)
-  end subroutine demean
+    integer, intent(in) :: nk, nl          ! largest number of windows in x and y
+    logical, intent(in) :: use_mask
+    integer, intent(in) :: nmax            ! largest number of seeds tracked together
+    call region_init(w%r, nsx, nsy, nk, nl, use_mask)
+    allocate (w%tmpl(nsx, nsy), w%xd(nsx, nsy), w%vis(nsx, nsy), w%tdiag(nsx, nsy), w%vdiag(nsx, nsy))
+    w%vis = 1.0_sp
+    call shared_init(w%s, nsx, nsy, nk, nl, nmax)
+    allocate (w%live(nmax))
+  end subroutine work_init
 
   !===========================================================================
-  ! Sliding cross-correlation (method=0) / normalized-covariance (method=1)
-  ! score between a (demeaned) template and the image at `tid`, over the
-  ! window offsets [k0,k1] x [l0,l1]. Mirrors VTTrac.jl's sliding_xcor /
-  ! sliding_ncov. `ymean` is updated incrementally (add the incoming column,
-  ! remove the outgoing one) between adjacent k -- this running update is
-  ! numerically fine (unlike the variance), but vyy/xysum are always
-  ! recomputed from scratch for the reason given at `demeaned_sums`.
+  ! Divide the seeds into groups, the units of work of a thread. Group g is
+  ! order(first(g):first(g+1)-1).
   !
-  ! The per-window vyy_sum/xysum accumulation is inlined here rather than
-  ! calling `demeaned_sums` with a `z(...)` array-section actual argument:
-  ! that section is strided (z's window is not contiguous when nx /= nsx),
-  ! so gfortran must copy it into a contiguous temporary on every one of the
-  ! (2*ixhw+1)*(2*iyhw+1) calls per template-step. Inlining removed that
-  ! copy and closed a ~15% regression against a benchmark gate (Julia v2.0.0: 0.244s; 
-  ! this function's un-inlined predecessor: ~0.257s; inlined: matches or beats Julia).
+  ! If seeds are dense enough to be tracked together, a group is made of at
+  ! most `nmax` seeds that start in the same frame and in the same tile of the
+  ! image. Otherwise `nmax` is 0, and groups are short runs of the list:
+  ! neighbors in the list are usually neighbors in the image, so a run shares
+  ! cache lines of the images and of the outputs.
   !===========================================================================
-  subroutine sliding_score(z, nx, ny, nt, nsx, nsy, xd, sigx, tid, method, &
-       k0, k1, l0, l1, use_zmiss, zmiss, fmiss_sp, scr, ok)
-    integer, intent(in) :: nx, ny, nt, nsx, nsy, tid, method, k0, k1, l0, l1
-    real(sp), intent(in) :: z(nx, ny, nt), xd(nsx, nsy), sigx, zmiss, fmiss_sp
-    logical, intent(in) :: use_zmiss
-    real(sp), intent(out) :: scr(k1 - k0 + 1, l1 - l0 + 1)
-    logical, intent(out) :: ok
+  subroutine make_groups(n, tid0, x0, y0, nx, ny, nt, nsx, nsy, nk, nl, nthr, may_share, order, first, nmax)
+    integer, intent(in) :: n, tid0(n), nx, ny, nt, nsx, nsy, nk, nl, nthr
+    real(dp), intent(in) :: x0(n), y0(n)
+    logical, intent(in) :: may_share
+    integer, allocatable, intent(out) :: order(:), first(:)
+    integer, intent(out) :: nmax
+    integer, allocatable :: tile(:), start(:)
+    integer :: m, i, chunk, ng
 
-    integer :: nsx2, nsy2, nsxy, kk, ll, lx0, ly0, i, k
-    real(sp) :: ymean, vyy_sum, xysum, sigx2, yleft, yright, d
+    nmax = 0
+    if (may_share .and. n > 1 .and. nk > 2 .and. nl > 2) call find_tiles()
 
-    nsx2 = nsx / 2; nsy2 = nsy / 2; nsxy = nsx * nsy
-    sigx2 = sigx * sigx
-    ok = .not. (k0 - nsx2 < 1 .or. k1 + nsx2 > nx .or. l0 - nsy2 < 1 .or. l1 + nsy2 > ny)
-    if (.not. ok) return
-
-    if (use_zmiss) then
-      if (any(z(k0 - nsx2:k1 + nsx2, l0 - nsy2:l1 + nsy2, tid) == zmiss)) then
-        ok = .false.
-        return
-      end if
-    end if
-
-    do ll = l0, l1
-      ly0 = ll - nsy2
-      lx0 = k0 - nsx2
-
-      ymean = 0.0_sp
-      do k = 1, nsy
-        do i = 1, nsx
-          ymean = ymean + z(lx0 + i - 1, ly0 + k - 1, tid)
-        end do
-      end do
-      ymean = ymean / real(nsxy, sp)
-
-      vyy_sum = 0.0_sp; xysum = 0.0_sp
-      do k = 1, nsy
-        do i = 1, nsx
-          d = z(lx0 + i - 1, ly0 + k - 1, tid) - ymean
-          vyy_sum = vyy_sum + d * d
-          xysum = xysum + xd(i, k) * d
-        end do
-      end do
-      call store_score(method, vyy_sum, xysum, nsxy, sigx, sigx2, fmiss_sp, scr(1, ll - l0 + 1))
-
-      do kk = k0 + 1, k1
-        lx0 = kk - nsx2
-        yleft = 0.0_sp; yright = 0.0_sp
-        do k = 1, nsy
-          yleft = yleft + z(lx0 - 1, ly0 + k - 1, tid)
-          yright = yright + z(lx0 + nsx - 1, ly0 + k - 1, tid)
-        end do
-        ymean = ymean + (yright - yleft) / real(nsxy, sp)
-
-        vyy_sum = 0.0_sp; xysum = 0.0_sp
-        do k = 1, nsy
-          do i = 1, nsx
-            d = z(lx0 + i - 1, ly0 + k - 1, tid) - ymean
-            vyy_sum = vyy_sum + d * d
-            xysum = xysum + xd(i, k) * d
-          end do
-        end do
-        call store_score(method, vyy_sum, xysum, nsxy, sigx, sigx2, fmiss_sp, scr(kk - k0 + 1, ll - l0 + 1))
-      end do
-    end do
-  end subroutine sliding_score
-
-  pure subroutine store_score(method, vyy_sum, xysum, nsxy, sigx, sigx2, fmiss_sp, out_val)
-    integer, intent(in) :: method, nsxy
-    real(sp), intent(in) :: vyy_sum, xysum, sigx, sigx2, fmiss_sp
-    real(sp), intent(out) :: out_val
-    real(sp) :: vyy, vxy
-    if (method == METHOD_XCOR) then
-      vyy = vyy_sum / real(nsxy, sp)
-      if (vyy <= 0.0_sp) then
-        out_val = fmiss_sp
-      else
-        vxy = xysum / real(nsxy, sp)
-        out_val = vxy / sqrt(vyy) / sigx
-      end if
-    else
-      vxy = xysum / real(nsxy, sp)
-      out_val = vxy / sigx2
-    end if
-  end subroutine store_score
-
-  !===========================================================================
-  ! Masked sliding score (xcor: sxy/sqrt(sxx*syy); ncov: sxy/sxx -- the same
-  ! cov(x,y)/var(x) normalization as the unmasked path, per VTTrac.jl v2.0.0's
-  ! fix: normalization must not depend on whether masking is active). Returns
-  ! ok=false if every window has fewer than min_samples jointly-visible
-  ! pixels.
-  !
-  ! Shortcut (mirrors VTTrac.jl's get_score_xcor_with_visible /
-  ! get_score_ncov_with_visible): if the *search-time* super-region (spanning
-  ! every window position that will be tested) is entirely visible, fall back
-  ! to the plain unmasked computation, ignoring the template's own visibility
-  ! altogether. This is checked only against the search time `tid`, not the
-  ! template's time -- so a template with masked-out pixels can still be
-  ! scored without any masking applied, if the search window happens to be
-  ! fully visible. Faithfully reproducing this (rather than "improving" it
-  ! to always honor template masking) is required for golden-data parity.
-  !===========================================================================
-  subroutine sliding_score_masked(z, nx, ny, nt, visible, nsx, nsy, tmpl, vis_tmpl, &
-       tid, method, k0, k1, l0, l1, use_zmiss, zmiss, min_samples, fmiss_sp, scr, ok)
-    integer, intent(in) :: nx, ny, nt, nsx, nsy, tid, method, k0, k1, l0, l1, min_samples
-    real(sp), intent(in) :: z(nx, ny, nt), tmpl(nsx, nsy), zmiss, fmiss_sp
-    logical, intent(in) :: visible(nx, ny, nt), vis_tmpl(nsx, nsy), use_zmiss
-    real(sp), intent(out) :: scr(k1 - k0 + 1, l1 - l0 + 1)
-    logical, intent(out) :: ok
-
-    integer :: nsx2, nsy2, kk, ll, lx0, ly0, i, k, cnt_n
-    real(sp) :: sx, sy, mx, my, ddx, ddy, sxx, syy, sxy
-    real(sp) :: xd_full(nsx, nsy), sigx_full
-    logical :: any_ok, jointly_visible
-
-    nsx2 = nsx / 2; nsy2 = nsy / 2
-    ok = .not. (k0 - nsx2 < 1 .or. k1 + nsx2 > nx .or. l0 - nsy2 < 1 .or. l1 + nsy2 > ny)
-    if (.not. ok) return
-
-    if (use_zmiss) then
-      if (any(z(k0 - nsx2:k1 + nsx2, l0 - nsy2:l1 + nsy2, tid) == zmiss)) then
-        ok = .false.
-        return
-      end if
-    end if
-
-    if (all(visible(k0 - nsx2:k1 + nsx2, l0 - nsy2:l1 + nsy2, tid))) then
-      call demean(tmpl, nsx, nsy, xd_full, sigx_full)
-      call sliding_score(z, nx, ny, nt, nsx, nsy, xd_full, sigx_full, tid, method, &
-           k0, k1, l0, l1, .false., zmiss, fmiss_sp, scr, ok)
-      return
-    end if
-
-    ! Inlined `masked_sums` (see the note on `sliding_score` above for why:
-    ! avoids a strided-array-section copy-in on every one of the
-    ! (2*ixhw+1)*(2*iyhw+1) window positions).
-    any_ok = .false.
-    do ll = l0, l1
-      ly0 = ll - nsy2
-      do kk = k0, k1
-        lx0 = kk - nsx2
-
-        cnt_n = 0; sx = 0.0_sp; sy = 0.0_sp
-        do k = 1, nsy
-          do i = 1, nsx
-            if (vis_tmpl(i, k) .and. visible(lx0 + i - 1, ly0 + k - 1, tid)) then
-              cnt_n = cnt_n + 1
-              sx = sx + tmpl(i, k)
-              sy = sy + z(lx0 + i - 1, ly0 + k - 1, tid)
-            end if
-          end do
-        end do
-
-        if (cnt_n < min_samples) then
-          scr(kk - k0 + 1, ll - l0 + 1) = fmiss_sp
-        else
-          mx = sx / real(cnt_n, sp)
-          my = sy / real(cnt_n, sp)
-          sxx = 0.0_sp; syy = 0.0_sp; sxy = 0.0_sp
-          do k = 1, nsy
-            do i = 1, nsx
-              jointly_visible = vis_tmpl(i, k) .and. visible(lx0 + i - 1, ly0 + k - 1, tid)
-              if (jointly_visible) then
-                ddx = tmpl(i, k) - mx
-                ddy = z(lx0 + i - 1, ly0 + k - 1, tid) - my
-                sxx = sxx + ddx * ddx
-                syy = syy + ddy * ddy
-                sxy = sxy + ddx * ddy
-              end if
-            end do
-          end do
-          if (method == METHOD_XCOR) then
-            scr(kk - k0 + 1, ll - l0 + 1) = sxy / sqrt(sxx * syy)
-          else
-            scr(kk - k0 + 1, ll - l0 + 1) = sxy / sxx
-          end if
-          any_ok = .true.
+    allocate (order(n), first(n + 1))
+    ng = 0
+    if (nmax == 0) then
+      chunk = max(1, min(16, n / (8 * nthr)))
+      do m = 1, n
+        order(m) = m
+        if (mod(m - 1, chunk) == 0) then
+          ng = ng + 1; first(ng) = m
         end if
       end do
-    end do
-    ok = any_ok
-  end subroutine sliding_score_masked
-
-  !===========================================================================
-  ! Peak/prominence-inside-template screening. Mirrors
-  ! VTTrac.jl's chk_zsub_peak_inside. Requires nsx>=3 and nsy>=3 (validated in
-  ! Python before this is ever called with use_peak_th=.true.).
-  !===========================================================================
-  pure subroutine chk_peak_inside(tmpl, nsx, nsy, th, failed)
-    integer, intent(in) :: nsx, nsy
-    real(sp), intent(in) :: tmpl(nsx, nsy), th
-    logical, intent(out) :: failed
-    real(sp) :: side_max, side_min, inner_max, inner_min
-
-    side_max = max(maxval(tmpl(:, 1)), maxval(tmpl(:, nsy)), &
-                    maxval(tmpl(1, 2:nsy - 1)), maxval(tmpl(nsx, 2:nsy - 1)))
-    side_min = min(minval(tmpl(:, 1)), minval(tmpl(:, nsy)), &
-                    minval(tmpl(1, 2:nsy - 1)), minval(tmpl(nsx, 2:nsy - 1)))
-    inner_max = maxval(tmpl(2:nsx - 1, 2:nsy - 1))
-    inner_min = minval(tmpl(2:nsx - 1, 2:nsy - 1))
-
-    if (inner_max > side_max + th * (inner_max - inner_min) .or. &
-        inner_min < side_min - th * (inner_max - inner_min)) then
-      failed = .false.
     else
-      failed = .true.
+      ! Sort by tile; within a tile, the seeds keep their order.
+      do i = 0, ubound(start, 1) - 1
+        do m = start(i), start(i + 1) - 1, nmax
+          ng = ng + 1; first(ng) = m
+        end do
+      end do
+      do m = 1, n
+        order(start(tile(m))) = m
+        start(tile(m)) = start(tile(m)) + 1
+      end do
     end if
-  end subroutine chk_peak_inside
+    first(ng + 1) = n + 1
+    first = first(1:ng + 1)
 
-  !===========================================================================
-  ! Find the score peak: integer location of the maximum (ties broken by
-  ! *last* occurrence in (outer k, inner l) scan order, to match VTTrac.jl's
-  ! `>=`-based findlast-like tie-break -- using `>` here would shift
-  ! status/count on ties and break golden-data parity), then optional 5-point
-  ! subgrid refinement. Mirrors VTTrac.jl's find_score_peak.
-  !===========================================================================
-  subroutine find_score_peak(scr, nk, nl, do_subgrid, use_gaussian, kpi, lpi, peak, margin, ok)
-    integer, intent(in) :: nk, nl
-    real(sp), intent(in) :: scr(nk, nl)
-    logical, intent(in) :: do_subgrid, use_gaussian
-    real(dp), intent(out) :: kpi, lpi, peak, margin
-    logical, intent(out) :: ok
+  contains
 
-    integer :: ii, jj, ipi, jpi
-    real(sp) :: best, bnd
-    real(dp) :: c, ld, rd, bd, td, kp, lp
-    logical :: sub_stat
+    !> Number the tiles, count the seeds in each, and see whether it pays to
+    !> track them together. Tile 0 is for seeds outside the images.
+    subroutine find_tiles()
+      type(shared_t) :: s
+      integer :: lo(3), hi(3), pos(3), ntx, nty, most
+      integer(int64) :: ntile
 
-    best = -huge(best)
-    ipi = 0; jpi = 0
-    do ii = 1, nk
-      do jj = 1, nl
-        if (.not. ieee_is_nan(scr(ii, jj)) .and. scr(ii, jj) >= best) then
-          best = scr(ii, jj)
-          ipi = ii; jpi = jj
+      lo = huge(lo); hi = 0
+      !$omp parallel do default(shared) num_threads(nthr) private(m, pos) reduction(min: lo) reduction(max: hi) &
+      !$omp   schedule(static) if (n > MANY)
+      do m = 1, n
+        pos = pixel(m)
+        if (pos(1) > 0) then
+          lo = min(lo, pos); hi = max(hi, pos)
         end if
       end do
-    end do
+      !$omp end parallel do
+      if (hi(1) == 0) return
+      ntx = (hi(1) - lo(1)) / TILE_SIZE + 1; nty = (hi(2) - lo(2)) / TILE_SIZE + 1
+      ntile = int(ntx, int64) * nty * (hi(3) - lo(3) + 1)
+      if (ntile > 100000 + 4 * int(n, int64)) return       ! far apart, not dense
 
-    margin = 0.0_dp
-    if (ipi == 0) then
-      ok = .false.
-      kpi = 0.0_dp; lpi = 0.0_dp; peak = 0.0_dp
+      allocate (tile(n), start(0:ntile + 1))
+      !$omp parallel do default(shared) num_threads(nthr) private(m, pos) schedule(static) if (n > MANY)
+      do m = 1, n
+        pos = pixel(m)
+        tile(m) = 0
+        if (pos(1) > 0) then
+          pos = pos - lo
+          tile(m) = 1 + pos(1) / TILE_SIZE + ntx * (pos(2) / TILE_SIZE + nty * pos(3))
+        end if
+      end do
+      !$omp end parallel do
+      start = 0
+      do m = 1, n
+        start(tile(m) + 1) = start(tile(m) + 1) + 1
+      end do
+      call shared_init(s, nsx, nsy, nk, nl, 0)
+      most = min(maxval(start(2:)), SHARE_MAX)
+      if (shared_gain(s, most, min(TILE_SIZE, hi(1) - lo(1) + 1), min(TILE_SIZE, hi(2) - lo(2) + 1), nk, nl) > 0) nmax = most
+      start(0) = 1
+      do i = 1, ubound(start, 1)
+        start(i) = start(i) + start(i - 1)
+      end do
+    end subroutine find_tiles
+
+    !> Pixel and frame that seed `m` starts from; (0, 0, 0) if outside.
+    pure function pixel(m) result(pos)
+      integer, intent(in) :: m
+      integer :: pos(3)
+      pos = 0
+      if (.not. (x0(m) >= 0.5_dp .and. x0(m) < nx + 0.5_dp .and. y0(m) >= 0.5_dp .and. y0(m) < ny + 0.5_dp)) return
+      if (tid0(m) < 1 .or. tid0(m) > nt) return
+      pos = [int(x0(m) + 0.5_dp), int(y0(m) + 0.5_dp), tid0(m)]
+    end function pixel
+  end subroutine make_groups
+
+  !===========================================================================
+  ! Position of the score peak from the scores of five windows, by an optional
+  ! 5-point fit. Mirrors VTTrac.jl's find_score_peak. `ok` is false if there is
+  ! no peak inside the search region, or if the template might match even better
+  ! next to the peak: at the edge, or where a window has no score.
+  ! (VTTrac.jl v2.0.0 fits the peak to its -999 for such windows.)
+  !===========================================================================
+  pure subroutine refine_peak(p, nk, nl, subgrid, use_gaussian, kpi, lpi, ok)
+    type(peak_t), intent(in) :: p
+    integer, intent(in) :: nk, nl                  ! number of windows in x and y
+    logical, intent(in) :: subgrid, use_gaussian
+    real(dp), intent(out) :: kpi, lpi
+    logical, intent(out) :: ok
+    real(dp) :: dk, dl
+    logical :: failed
+
+    kpi = 0.0_dp; lpi = 0.0_dp
+    ok = p%k > 1 .and. p%k < nk .and. p%l > 1 .and. p%l < nl
+    if (.not. ok) return
+    ok = .not. any(ieee_is_nan([p%left, p%right, p%below, p%above]))
+    if (.not. ok) return
+    if (.not. subgrid) then
+      kpi = real(p%k, dp); lpi = real(p%l, dp)
       return
     end if
-
-    ok = .not. (ipi == 1 .or. ipi == nk .or. jpi == 1 .or. jpi == nl)
-    if (.not. ok) then
-      kpi = 0.0_dp; lpi = 0.0_dp; peak = 0.0_dp
-      return
-    end if
-
-    ! Margin of the (grid) peak over the best score on the search-window
-    ! boundary; the subgrid refinement below does not enter, so the margin is
-    ! a property of the raw score surface.
-    bnd = -huge(bnd)
-    do ii = 1, nk
-      if (.not. ieee_is_nan(scr(ii, 1))) bnd = max(bnd, scr(ii, 1))
-      if (.not. ieee_is_nan(scr(ii, nl))) bnd = max(bnd, scr(ii, nl))
-    end do
-    do jj = 2, nl - 1
-      if (.not. ieee_is_nan(scr(1, jj))) bnd = max(bnd, scr(1, jj))
-      if (.not. ieee_is_nan(scr(nk, jj))) bnd = max(bnd, scr(nk, jj))
-    end do
-    if (bnd > -huge(bnd)) then
-      margin = real(best, dp) - real(bnd, dp)
+    if (use_gaussian) then
+      call subgrid_peak_gaussian(p%c, p%left, p%right, p%below, p%above, dk, dl, failed)
     else
-      margin = huge(1.0_dp)  ! fully masked boundary cannot veto an interior peak
+      call subgrid_peak_epara(p%c, p%left, p%right, p%below, p%above, dk, dl, failed)
     end if
-
-    kpi = real(ipi, dp)
-    lpi = real(jpi, dp)
-    peak = real(best, dp)
-
-    if (do_subgrid) then
-      c = real(scr(ipi, jpi), dp)
-      ld = real(scr(ipi - 1, jpi), dp)
-      rd = real(scr(ipi + 1, jpi), dp)
-      bd = real(scr(ipi, jpi - 1), dp)
-      td = real(scr(ipi, jpi + 1), dp)
-      if (use_gaussian) then
-        call subgrid_peak_gaussian(c, ld, rd, bd, td, kp, lp, peak, sub_stat)
-      else
-        call subgrid_peak_epara(c, ld, rd, bd, td, kp, lp, peak, sub_stat)
-      end if
-      if (sub_stat) then
-        ok = .false.
-        kpi = 0.0_dp; lpi = 0.0_dp; peak = 0.0_dp
-        return
-      end if
-      kpi = kpi + kp
-      lpi = lpi + lp
-    end if
-  end subroutine find_score_peak
+    ok = .not. failed
+    if (.not. ok) return
+    kpi = real(p%k, dp) + dk
+    lpi = real(p%l, dp) + dl
+  end subroutine refine_peak
 
   !===========================================================================
   ! 5-point elliptic-paraboloid subgrid peak. Mirrors
   ! VTTrac.jl's find_subgrid_peak_5pt_epara.
   !===========================================================================
-  pure subroutine subgrid_peak_epara(c, l, r, b, t, kp, lp, peak, stat)
+  pure subroutine subgrid_peak_epara(c, l, r, b, t, kp, lp, stat)
     real(dp), intent(in) :: c, l, r, b, t
-    real(dp), intent(out) :: kp, lp, peak
+    real(dp), intent(out) :: kp, lp
     logical, intent(out) :: stat
     real(dp) :: ld, rd, bd, td, p, q
 
@@ -800,29 +687,28 @@ contains
     stat = .not. (ld <= 0.0_dp .and. rd <= 0.0_dp .and. bd <= 0.0_dp .and. td <= 0.0_dp &
             .and. (ld < 0.0_dp .or. rd < 0.0_dp) .and. (bd < 0.0_dp .or. td < 0.0_dp))
     if (stat) then
-      kp = 0.0_dp; lp = 0.0_dp; peak = 0.0_dp
+      kp = 0.0_dp; lp = 0.0_dp
       return
     end if
     p = -(ld + rd) / 2.0_dp
     q = -(bd + td) / 2.0_dp
     kp = (rd - ld) / (4.0_dp * p)
     lp = (td - bd) / (4.0_dp * q)
-    peak = c + p * kp * kp + q * lp * lp
   end subroutine subgrid_peak_epara
 
   !===========================================================================
   ! 5-point Gaussian subgrid peak (log-space elliptic paraboloid). Mirrors
   ! VTTrac.jl's find_subgrid_peak_5pt_gaus. Requires all five inputs positive.
   !===========================================================================
-  pure subroutine subgrid_peak_gaussian(c, l, r, b, t, kp, lp, peak, stat)
+  pure subroutine subgrid_peak_gaussian(c, l, r, b, t, kp, lp, stat)
     real(dp), intent(in) :: c, l, r, b, t
-    real(dp), intent(out) :: kp, lp, peak
+    real(dp), intent(out) :: kp, lp
     logical, intent(out) :: stat
     real(dp) :: cc, lc, rc, bc, tc, p, q
 
     stat = .not. (c > 0.0_dp .and. l > 0.0_dp .and. r > 0.0_dp .and. b > 0.0_dp .and. t > 0.0_dp)
     if (stat) then
-      kp = 0.0_dp; lp = 0.0_dp; peak = 0.0_dp
+      kp = 0.0_dp; lp = 0.0_dp
       return
     end if
     cc = log(c)
@@ -830,14 +716,13 @@ contains
     stat = .not. (lc <= 0.0_dp .and. rc <= 0.0_dp .and. bc <= 0.0_dp .and. tc <= 0.0_dp &
             .and. (lc < 0.0_dp .or. rc < 0.0_dp) .and. (bc < 0.0_dp .or. tc < 0.0_dp))
     if (stat) then
-      kp = 0.0_dp; lp = 0.0_dp; peak = 0.0_dp
+      kp = 0.0_dp; lp = 0.0_dp
       return
     end if
     p = -(lc + rc) / 2.0_dp
     q = -(bc + tc) / 2.0_dp
     kp = (rc - lc) / (4.0_dp * p)
     lp = (tc - bc) / (4.0_dp * q)
-    peak = exp(cc + p * kp * kp + q * lp * lp)
   end subroutine subgrid_peak_gaussian
 
 end module pyvttrac_core

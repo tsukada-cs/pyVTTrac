@@ -67,6 +67,14 @@ def concat_bidirectional(
             "forward/backward legs start at different times must be "
             "combined by the caller."
         )
+    if not (
+        np.array_equal(forward.x[0], backward.x[0], equal_nan=True)
+        and np.array_equal(forward.y[0], backward.y[0], equal_nan=True)
+    ):
+        raise ValueError(
+            "forward and backward must start from the same positions: "
+            "their x[0] and y[0] must be identical"
+        )
 
     has_templates = forward.templates is not None
     if has_templates != (backward.templates is not None):

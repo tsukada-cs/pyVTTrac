@@ -11,25 +11,29 @@
 python module _core
     interface
         module pyvttrac_core
-            subroutine track(z,nx,ny,nt,t,use_zmiss,zmiss,use_mask,visible,min_samples,&
+            subroutine track(z,nx,ny,nt,t,zmiss,&
+                              use_mask,masked,mx,my,mt,min_samples,&
                               nsx,nsy,ixhw,iyhw,itstep,nsteps,n,tid0,x0,y0,vx0,vy0,&
                               method,subgrid,subgrid_gaus,sth0,sth1,use_vch,vxch,vych,&
-                              use_peak_th,peak_th,use_cth,cth,use_mth,mth,fixed_template,fmiss,imiss,nthreads,&
+                              use_peak_th,peak_th,use_cth,cth,use_mth,mth,fixed_template,nthreads,&
                               cnt,status,tid,xo,yo,vxo,vyo,score,want_zss,zss,want_scr,scr_ary)
+                threadsafe ! releases the GIL: other Python threads run on while tracking
                 real*4 dimension(nx,ny,nt),intent(in) :: z
                 integer, optional,intent(in),check(shape(z,0)==nx),depend(z) :: nx=shape(z,0)
                 integer, optional,intent(in),check(shape(z,1)==ny),depend(z) :: ny=shape(z,1)
                 integer, optional,intent(in),check(shape(z,2)==nt),depend(z) :: nt=shape(z,2)
                 real*8 dimension(nt),intent(in),depend(nt) :: t
-                logical intent(in) :: use_zmiss
                 real*4 intent(in) :: zmiss
                 logical intent(in) :: use_mask
-                logical dimension(nx,ny,nt),intent(in),depend(nx,ny,nt) :: visible
+                integer*1 dimension(mx,my,mt),intent(in) :: masked
+                integer, optional,intent(in),check(shape(masked,0)==mx),depend(masked) :: mx=shape(masked,0)
+                integer, optional,intent(in),check(shape(masked,1)==my),depend(masked) :: my=shape(masked,1)
+                integer, optional,intent(in),check(shape(masked,2)==mt),depend(masked) :: mt=shape(masked,2)
                 integer intent(in) :: min_samples
                 integer intent(in) :: nsx
                 integer intent(in) :: nsy
-                integer intent(in) :: ixhw
-                integer intent(in) :: iyhw
+                integer dimension(nt),intent(in),depend(nt) :: ixhw
+                integer dimension(nt),intent(in),depend(nt) :: iyhw
                 integer intent(in) :: itstep
                 integer intent(in) :: nsteps
                 integer, optional,intent(in),check(shape(tid0,0)==n),depend(tid0) :: n=shape(tid0,0)
@@ -53,17 +57,15 @@ python module _core
                 logical intent(in) :: use_mth
                 real*4 intent(in) :: mth
                 logical intent(in) :: fixed_template
-                real*8 intent(in) :: fmiss
-                integer intent(in) :: imiss
                 integer intent(in) :: nthreads
                 integer dimension(n),intent(out),depend(n) :: cnt
                 integer dimension(n),intent(out),depend(n) :: status
-                integer dimension(1 + nsteps,n),intent(out),depend(nsteps,n) :: tid
-                real*8 dimension(1 + nsteps,n),intent(out),depend(nsteps,n) :: xo
-                real*8 dimension(1 + nsteps,n),intent(out),depend(nsteps,n) :: yo
-                real*8 dimension(nsteps,n),intent(out),depend(nsteps,n) :: vxo
-                real*8 dimension(nsteps,n),intent(out),depend(nsteps,n) :: vyo
-                real*8 dimension(nsteps,n),intent(out),depend(nsteps,n) :: score
+                integer dimension(n,1 + nsteps),intent(out),depend(nsteps,n) :: tid
+                real*8 dimension(n,1 + nsteps),intent(out),depend(nsteps,n) :: xo
+                real*8 dimension(n,1 + nsteps),intent(out),depend(nsteps,n) :: yo
+                real*8 dimension(n,nsteps),intent(out),depend(nsteps,n) :: vxo
+                real*8 dimension(n,nsteps),intent(out),depend(nsteps,n) :: vyo
+                real*8 dimension(n,nsteps),intent(out),depend(nsteps,n) :: score
                 logical intent(in) :: want_zss
                 real*4 dimension(:,:,:,:),intent(inout) :: zss
                 logical intent(in) :: want_scr

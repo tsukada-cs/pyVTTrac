@@ -34,6 +34,40 @@ def test_workers_1_vs_8_bit_identical():
         assert np.array_equal(a, b, equal_nan=True), f"{name} differs between workers=1 and workers=8"
 
 
+@pytest.mark.parametrize("method", ["xcor", "ncov"])
+@pytest.mark.parametrize("spacing", [1, 5])
+def test_score_is_that_of_the_best_window(spacing, method):
+    """It is not the height of the fitted peak, which is often above 1. `min_score` is compared with it."""
+    z = _wave_field(nt=3)
+    x0, y0 = vt.seed_grid(z.shape, spacing, margin=10)
+    kwargs = dict(template=7, search_radius=4, nsteps=2, method=method)
+    first = []
+    for subgrid in ("paraboloid", "gaussian", None):
+        res = vt.track(z, x0, y0, subgrid=subgrid, min_score=-9.0, diagnostics="score_grids", **kwargs)
+        first.append(res.score[0])
+        limits = np.nanmedian(res.score, axis=(1, 2))
+        low = vt.track(z, x0, y0, subgrid=subgrid, min_score=limits, **kwargs)
+        clear = res.ok & (np.abs(res.score[1] - limits[1]) > 1e-5)  # the seeds that are left affect the rounding
+        assert clear.mean() > 0.7
+        np.testing.assert_allclose(res.score[:, res.ok], res.score_grids.max(axis=(1, 2))[:, res.ok], rtol=0, atol=1e-5)
+        count = np.where(res.score[0] < limits[0], 0, np.where(res.score[1] < limits[1], 2, 3))[clear]
+        assert set(count) == {0, 2, 3}
+        np.testing.assert_array_equal(low.count[clear], count)
+        np.testing.assert_array_equal(low.status[clear], np.where(count == 3, Status.OK, Status.SCORE_BELOW_THRESHOLD))
+    np.testing.assert_array_equal(first[0], first[1])
+    np.testing.assert_array_equal(first[0], first[2])
+
+
+@pytest.mark.parametrize("spacing", [1, 5])
+def test_no_correlation_is_above_1(spacing):
+    """Not even by a rounding error, for identical images."""
+    z = np.broadcast_to(_wave_field(nt=1) + 5.0, (2, 60, 60))
+    x0, y0 = vt.seed_grid(z.shape, spacing, margin=8)
+    res = vt.track(z, x0, y0, template=5, search_radius=3, nsteps=1, diagnostics="score_grids")
+    assert res.ok.all() and res.score.min() > 0.9999
+    assert res.score.max() == 1.0 < res.score_grids.max()
+
+
 def test_diagnostics_does_not_change_primary_outputs():
     z = _wave_field()
     x0, y0 = vt.seed_grid(z.shape, spacing=5, margin=8)
@@ -70,6 +104,91 @@ def test_nan_and_missing_value_are_equivalent():
     assert res_nan.status[0] == Status.TEMPLATE_READ_FAILED
     np.testing.assert_array_equal(res_sentinel.count, res_nan.count)
     np.testing.assert_array_equal(res_sentinel.status, res_nan.status)
+
+
+def test_missing_pixels_matter_only_where_they_are_used():
+    z = _wave_field()
+    x0, y0 = vt.seed_grid(z.shape, spacing=5, margin=8)
+    whole = vt.track(z, x0, y0, t0=0, **_common_kwargs())
+    z[:, :12, :12] = np.nan
+    res = vt.track(z, x0, y0, t0=0, **_common_kwargs())
+
+    far = (x0 > 30) | (y0 > 30)
+    assert whole.ok[far].all()
+    np.testing.assert_array_equal(res.status[far], whole.status[far])
+    for name in ("x", "y", "vx", "vy", "score"):
+        np.testing.assert_allclose(getattr(res, name)[..., far], getattr(whole, name)[..., far], rtol=0, atol=1e-9)
+    assert (res.status[(x0 < 12) & (y0 < 12)] == Status.TEMPLATE_READ_FAILED).all()
+
+
+def test_frames_out_of_reach_do_not_matter():
+    z = _wave_field(nt=12)
+    x0, y0 = vt.seed_grid(z.shape, spacing=6, margin=12)
+    t0 = np.where(x0 > 30, 5, 4)
+    kwargs = dict(template=7, search_radius=4, nsteps=2, step=2, min_score=0.3)  # reads frames 4 to 9
+    whole = vt.track(z, x0, y0, t0, **kwargs)
+    z[:4] = np.nan
+    z[10:] = 1.0e30
+    res = vt.track(z, x0, y0, t0, **kwargs)
+
+    assert res.ok.all()
+    np.testing.assert_array_equal(res.t_index, t0 + 2 * np.arange(3)[:, None, None])
+    for name in ("t_index", "x", "y", "vx", "vy", "score"):
+        np.testing.assert_array_equal(getattr(res, name), getattr(whole, name))
+
+
+@pytest.mark.parametrize("step, expected", [
+    (1, "TID_START_OUT_OF_RANGE TID_START_OUT_OF_RANGE OK TID_END_OUT_OF_RANGE TID_END_OUT_OF_RANGE TID_START_OUT_OF_RANGE"),
+    (-1, "TID_START_OUT_OF_RANGE TID_START_OUT_OF_RANGE TID_END_OUT_OF_RANGE OK OK TID_START_OUT_OF_RANGE"),
+])
+def test_start_frames_out_of_range(step, expected):
+    z = _wave_field(nt=4)
+    t0 = np.array([-9, -1, 0, 2, 3, 4])
+    kwargs = dict(template=7, search_radius=4, nsteps=2, step=step, min_score=0.3)
+    res = vt.track(z, np.full(6, 30.0), np.full(6, 30.0), t0, **kwargs)
+    assert [Status(s).name for s in res.status] == expected.split()
+    np.testing.assert_array_equal(res.t_index[0], t0)
+    np.testing.assert_array_equal(vt.track(z, [30.0, 30.0], [30.0, 30.0], np.array([-5, 2]), **kwargs).t_index[0], [-5, 2])
+
+    # all of them out of range
+    res = vt.track(z, np.full(2, 30.0), np.full(2, 30.0), np.array([-5, 9]), **kwargs)
+    assert (res.status == Status.TID_START_OUT_OF_RANGE).all()
+    assert (res.t_index == -1).sum() == 4
+
+
+@pytest.mark.parametrize("subgrid", ["paraboloid", None])
+def test_seeds_that_are_nowhere(subgrid):
+    """In particular, large numbers must not wrap around to a place or a frame that exists."""
+    z = _wave_field(nt=4)
+    kwargs = dict(template=7, search_radius=4, nsteps=1, min_score=0.3, subgrid=subgrid)
+    x0 = np.array([30.0, np.nan, np.inf, -1e10, 2.0**32 + 30, 1e300])
+    res = vt.track(z, x0, np.full(6, 30.0), **kwargs)
+    assert res.status.tolist() == [Status.OK] + 5 * [Status.TEMPLATE_READ_FAILED]
+    np.testing.assert_array_equal(res.x[0], x0)
+    res = vt.track(z, np.full(6, 30.0), np.full(6, 30.0), first_guess=(0.0, x0 - 30.0), **kwargs)
+    assert res.status.tolist() == [Status.OK] + 5 * [Status.SCORE_COMPUTATION_FAILED]
+
+    for t0 in ([0, 2**31, 2**32, 2**32 + 1, -(2**32), 2**62], [0.0, np.nan, np.inf, -np.inf, 2.0**32, 1e300]):
+        res = vt.track(z, np.full(6, 30.0), np.full(6, 30.0), np.array(t0), **kwargs)
+        assert res.status.tolist() == [Status.OK] + 5 * [Status.TID_START_OUT_OF_RANGE]
+        assert ((res.t_index[0, 1:] < 0) | (res.t_index[0, 1:] >= 4)).all()
+
+
+@pytest.mark.parametrize("convert", [
+    lambda a: a.astype(np.float64),
+    lambda a: a.astype(">f4"),
+    lambda a: np.asfortranarray(a),
+    lambda a: np.repeat(a, 2, axis=2)[:, :, ::2],
+], ids=["float64", "big-endian", "Fortran order", "strided"])
+def test_type_and_layout_of_the_input_do_not_matter(convert):
+    z = _wave_field()
+    mask = z > 0.98
+    x0, y0 = vt.seed_grid(z.shape, spacing=5, margin=8)
+    a = vt.track(z, x0, y0, t0=2, mask=mask, **_common_kwargs())
+    b = vt.track(convert(z), x0, y0, t0=2, mask=np.asfortranarray(mask), **_common_kwargs())
+    assert a.ok.any()
+    for name in ("status", "t_index", "x", "y", "vx", "vy", "score"):
+        np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
 
 
 def test_nan_does_not_mutate_input_array():
@@ -167,6 +286,51 @@ def test_result_search_radius_derived_from_velocity():
     assert res.search_radius == expected
 
 
+def test_every_step_is_searched_as_far_as_search_velocity_goes():
+    rng = np.random.default_rng(0)
+    image = rng.normal(size=(100, 130))
+    for _ in range(3):
+        image = (image + np.roll(image, 1, 0) + np.roll(image, 1, 1) + np.roll(image, -1, 0) + np.roll(image, -1, 1)) / 5
+    time = np.array([0.0, 10.0, 20.0, 60.0, 70.0])                    # a gap: 14 pixels instead of 3.5
+    z = np.stack([np.roll(image, round(0.35 * t), axis=1) for t in time])
+    x0, y0 = vt.seed_grid(z.shape, spacing=12, margin=(24, 40))
+    kwargs = dict(template=11, search_velocity=(0.1, 0.4), nsteps=1, diagnostics="score_grids", min_score=0.7)
+    for t0, step, radius in ((0, 1, (2, 5)), (2, 1, (5, 17)), (3, 1, (2, 5)), (3, -1, (5, 17)), (4, -1, (2, 5))):
+        res = vt.track(z, x0, y0, t0, time=time, step=step, **kwargs)
+        assert res.search_radius == radius
+        assert res.ok.all()
+        np.testing.assert_allclose(res.vx, 0.35, atol=0.06)
+    res = vt.track(z, x0, y0, [[0, 2, 3, 0, 2]] * 5, time=time, **kwargs)
+    assert res.search_radius == (5, 17)                                 # the largest one
+    assert res.ok.all()
+    scored = ~np.isnan(res.score_grids[0, :, :, 0])
+    np.testing.assert_array_equal(scored.sum(axis=(0, 1)), [5 * 11, 11 * 35, 5 * 11, 5 * 11, 11 * 35])
+    assert scored[3:8, 12:23].all()                                     # smaller ones are in the middle
+
+    # The largest one that fits into the image, which need not be a square.
+    for part, center, radius in ((z[:, :25], (12, 65), (5, 17)), (z[:, :, :40], (50, 20), (2, 5))):
+        res = vt.track(part, [center[1]] * 2, [center[0]] * 2, [0, 2], time=time, **kwargs)
+        assert res.search_radius == radius
+        assert res.score_grids.shape[1:3] == (2 * radius[0] + 1, 2 * radius[1] + 1)
+        assert res.ok.tolist() == [True, radius == (5, 17)]
+
+
+@pytest.mark.parametrize("nanoseconds", [1_000, 60 * 10**9])
+def test_dates_and_integers_as_time(nanoseconds):
+    """Nanoseconds since 1970 have more digits than a float64; intervals must be exact all the same."""
+    z = _wave_field(nt=4)
+    dates = np.datetime64("2026-07-01T12:00", "ns") + nanoseconds * np.arange(4)
+    kwargs = dict(template=7, search_radius=4, nsteps=2, min_score=0.3)
+    expected = vt.track(z, [30.0], [30.0], **kwargs)
+    assert expected.ok.all()
+    for time in (dates, dates.astype(np.int64), dates.astype(np.uint64), dates - dates[2]):
+        res = vt.track(z, [30.0], [30.0], time=time, **kwargs)
+        np.testing.assert_array_equal(res.x, expected.x)
+        np.testing.assert_allclose(res.vx * nanoseconds, expected.vx, rtol=1e-12)
+    backward = vt.track(z[::-1], [30.0], [30.0], time=dates[::-1].astype(np.uint64), **kwargs)
+    np.testing.assert_allclose(backward.vx * nanoseconds, vt.track(z, [30.0], [30.0], 3, step=-1, **kwargs).vx, rtol=1e-12)
+
+
 def test_to_dataframe_shape_and_columns():
     pytest.importorskip("pandas")
     z = _wave_field()
@@ -181,6 +345,25 @@ def test_to_dataframe_shape_and_columns():
         assert col in df.columns
     # step==0 rows have no vx/vy/score yet (no step has been taken)
     assert df.loc[df["step"] == 0, "vx"].isna().all()
+
+
+@pytest.mark.parametrize("seed_shape", [(), (5,), (3, 4)])
+def test_to_dataframe_values(seed_shape):
+    pytest.importorskip("pandas")
+    rng = np.random.default_rng(0)
+    x0, y0 = rng.uniform(3, 57, seed_shape), rng.uniform(3, 57, seed_shape)  # some fail at the edge
+    res = vt.track(_wave_field(), x0, y0, t0=1, **_common_kwargs())
+    df = res.to_dataframe().set_index(["seed", "step"])
+
+    assert len(df) == max(1, x0.size) * 5
+    for m, at in enumerate(np.ndindex(seed_shape)):
+        for j in range(5):
+            row = df.loc[(m, j)]
+            assert (row["count"], row["status"], row["t_index"]) == (res.count[at], res.status[at], res.t_index[(j, *at)])
+            for name in ("x", "y"):
+                np.testing.assert_equal(row[name], getattr(res, name)[(j, *at)])
+            for name in ("vx", "vy", "score"):
+                np.testing.assert_equal(row[name], getattr(res, name)[(j - 1, *at)] if j else np.nan)
 
 
 def test_to_xarray_shape_and_dims():
@@ -211,6 +394,15 @@ def test_to_xarray_step_coords_reflect_negative_step():
     nsteps = 4
     np.testing.assert_array_equal(ds["step"].values, -np.arange(nsteps + 1))
     np.testing.assert_array_equal(ds["step_v"].values, -np.arange(nsteps) - 0.5)
+
+
+@pytest.mark.parametrize("step", [1, 2, -3])
+def test_to_xarray_step_v_is_halfway_between_steps(step):
+    pytest.importorskip("xarray")
+    res = vt.track(_wave_field(), [30.0], [30.0], 5, template=7, search_radius=5, nsteps=2, step=step, min_score=0.3)
+    ds = res.to_xarray()
+    np.testing.assert_array_equal(ds["step"].values, [0, step, 2 * step])
+    np.testing.assert_array_equal(ds["step_v"].values, [0.5 * step, 1.5 * step])
 
 
 def test_to_xarray_cf_acdd_metadata():
@@ -320,6 +512,19 @@ def test_to_xarray_non_separable_2d_seed_gets_full_auxiliary_coord():
     np.testing.assert_allclose(ds["seed_x"].values, x0)
 
 
+def test_to_xarray_almost_regular_seeds_keep_their_positions():
+    """1-D coordinates would misplace them."""
+    pytest.importorskip("xarray")
+    grid = vt.Grid(x0=5.0e6, y0=5.0e6, dx=2000.0, dy=2000.0)
+    for off_x, off_y in ((1.0, 1.0), (1.0, 0.0), (0.0, 1.0)):    # small fractions of the coordinates
+        x0, y0 = np.meshgrid(*[5.0e6 + 2000.0 * np.arange(15, 45, 10)] * 2)
+        x0[1, 1] += off_x
+        y0[1, 1] += off_y
+        ds = vt.track(_wave_field(), x0, y0, grid=grid, template=7, search_radius=5, nsteps=1).to_xarray()
+        np.testing.assert_array_equal(ds["seed_x"].values, x0)
+        np.testing.assert_array_equal(ds["seed_y"].values, y0)
+
+
 def test_to_xarray_units_from_grid():
     pytest.importorskip("xarray")
     from pyvttrac.grid import Grid
@@ -384,6 +589,19 @@ def test_to_xarray_missing_dependency_raises_informative_error(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", fake_import)
     with pytest.raises(ImportError, match="xarray"):
         res.to_xarray()
+
+
+def test_diagnostics_are_nan_where_nothing_was_computed():
+    z = _wave_field(nt=4)
+    z[2, 40, 40] = np.nan                                   # stops the second seed in the second step
+    res = vt.track(z, [15.0, 40.0, 2.0], [15.0, 40.0, 2.0], template=7, search_radius=(2, 4), nsteps=3, min_score=0.0,
+                   diagnostics=True)
+    assert res.count.tolist() == [4, 2, 0]
+    missing = np.isnan(res.templates)
+    np.testing.assert_array_equal(missing.all(axis=(1, 2)), missing.any(axis=(1, 2)))
+    np.testing.assert_array_equal(missing.any(axis=(1, 2)), [[0, 0, 1], [0, 0, 1], [0, 1, 1], [0, 1, 1]])
+    assert np.isnan(res.score_grids[:, :, :, 2]).all() and np.isnan(res.score_grids[1:, :, :, 1]).all()
+    assert not np.isnan(res.score_grids[:, :, :, 0]).any() and not np.isnan(res.score_grids[0, :, :, 1]).any()
 
 
 def test_diagnostics_templates_only():

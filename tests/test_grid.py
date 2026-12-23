@@ -78,6 +78,23 @@ def test_max_velocity_change_is_effective_with_negative_dy():
     assert res_free.status[0] != Status.VELOCITY_CHANGE_TOO_LARGE
 
 
+@pytest.mark.parametrize("dy", [1.0, -1.0])
+@pytest.mark.parametrize("axis", ["y", "x"])
+def test_max_velocity_change_limits_each_component(axis, dy):
+    """A pattern that rests and then moves by 2 pixels along one axis."""
+    a = np.random.default_rng(0).normal(size=(60, 60))
+    for _ in range(3):
+        a = (a + np.roll(a, 1, 0) + np.roll(a, 1, 1) + np.roll(a, -1, 0) + np.roll(a, -1, 1)) / 5
+    z = np.stack([a, a, np.roll(a, 2, axis=0 if axis == "y" else 1)])
+    grid = Grid(x0=0.0, y0=0.0, dx=1.0, dy=dy)
+    x0, y0 = vt.seed_grid(z.shape, 8, 16)
+    kwargs = dict(template=9, search_radius=4, nsteps=2, grid=grid)
+    for along, across, allowed in ((2.5, 1.0, True), (1.5, 1.0, False), (1.5, 9.0, False)):
+        limits = (along, across) if axis == "y" else (across, along)
+        res = vt.track(z, x0, grid.to_phys_y(y0), max_velocity_change=limits, **kwargs)
+        assert (res.status == (Status.OK if allowed else Status.VELOCITY_CHANGE_TOO_LARGE)).all()
+
+
 def _wave_field(nt=8, ny=60, nx=60, k=2 * np.pi / 12, cx=1.5, cy=1.5):
     t = np.arange(nt, dtype=np.float64)
     tg, yg, xg = np.meshgrid(t, np.arange(ny), np.arange(nx), indexing="ij")
@@ -122,6 +139,29 @@ def test_from_coords_rejects_non_equally_spaced():
     y_coord = np.array([0.0, 1.0, 2.0])
     with pytest.raises(ValueError):
         Grid.from_coords(x_coord, y_coord)
+
+
+@pytest.mark.parametrize("first, step, size", [(-0.0999, 5.6e-5, 3500), (100.0, 0.02, 3500), (4.5e6, -1000.0, 5500)],
+                         ids=["radians", "degrees", "meters"])
+def test_from_coords_is_not_misled_by_rounded_coordinates(first, step, size):
+    """In single precision, two neighbors do not tell the spacing accurately enough for a large image."""
+    exact = first + step * np.arange(size)
+    grid = Grid.from_coords(exact.astype(np.float32), exact.astype(np.float32))
+    assert grid.dx == pytest.approx(step, rel=1e-5)
+    np.testing.assert_allclose(grid.to_index_x(exact), np.arange(size), rtol=0, atol=0.02)
+    np.testing.assert_allclose(grid.to_index_y(exact), np.arange(size), rtol=0, atol=0.02)
+
+
+@pytest.mark.parametrize("coordinate", [
+    [0.0, 1.0, 2.02, 3.0, 4.0],
+    np.cumsum(np.linspace(1.0, 1.001, 200)),                # slowly growing steps add up to 2.5 % of a pixel
+    [0.0, 1.0, np.nan, 3.0], [np.nan, 1.0, 2.0], [1.0, 1.0, 1.0], [0.0, 1.0, 0.0],
+])
+def test_from_coords_rejects_what_misplaces_pixels(coordinate):
+    with pytest.raises(ValueError, match="equally spaced"):
+        Grid.from_coords(coordinate, [0.0, 1.0])
+    with pytest.raises(ValueError, match="equally spaced"):
+        Grid.from_coords([0.0, 1.0], coordinate)
 
 
 def test_from_coords_requires_at_least_two_points():

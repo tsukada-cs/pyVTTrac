@@ -17,9 +17,11 @@ matching, in a Lagrangian (PTV-style) manner. See the top-level
 
 ## Provenance
 
-pyVTTrac's Fortran computational core is a direct port of
-[`VTTrac.jl`](https://github.com/tsukada-cs/VTTrac.jl) v2.0.0, which is
+pyVTTrac's Fortran computational core is a port of
+[`VTTrac.jl`](https://github.com/tsukada-cs/VTTrac.jl) v2.0.0, with
+[some corrections](migration-v1-to-v2.md#differences-from-vttracjl-v200). It is
 itself based on [`VTTrac`](https://github.com/thorinouchi/VTTrac) by Takeshi
 Horinouchi. `VTTrac.jl` also serves as the reference implementation this
 package's test suite is validated against (`tests/test_golden.py`,
-`tools/gen_golden.jl`).
+`tools/gen_golden.jl`), along with an independent implementation in plain NumPy
+(`tests/reference.py`).

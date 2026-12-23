@@ -2,6 +2,8 @@
 exception rather than crash, corrupt memory, or silently misbehave.
 """
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -26,6 +28,39 @@ def test_template_size_must_be_positive():
         TrackingConfig(template=(0, 5), search_velocity=(1.0, 1.0))
     with pytest.raises(ValueError):
         TrackingConfig(template=(5, -1), search_velocity=(1.0, 1.0))
+
+
+def test_template_must_have_at_least_3_pixels():
+    """Any 2 pixels correlate perfectly."""
+    for size in (1, (1, 2), (2, 1)):
+        with pytest.raises(ValueError, match="3 pixels"):
+            TrackingConfig(template=size, search_radius=2)
+    for size in (2, (1, 3), (3, 1)):
+        TrackingConfig(template=size, search_radius=2)
+
+
+def test_search_radius_must_be_at_least_1():
+    """With 0, no window has the neighbors that a peak needs."""
+    for radius in (0, (0, 3), (3, -1)):
+        with pytest.raises(ValueError, match="search_radius"):
+            TrackingConfig(template=5, search_radius=radius)
+
+
+@pytest.mark.parametrize("arguments", [
+    dict(template=7.5), dict(template=(7, 7.5)), dict(search_radius=2.5), dict(nsteps=1.5), dict(step=0.5),
+    dict(min_samples=3.5), dict(search_radius=np.nan),
+])
+def test_numbers_of_pixels_and_steps_must_be_whole(arguments):
+    with pytest.raises(ValueError):
+        TrackingConfig(**(dict(template=7, search_radius=2) | arguments))
+
+
+def test_whole_numbers_of_any_type_are_accepted():
+    cfg = TrackingConfig(template=7.0, search_radius=(np.int16(2), np.float32(3.0)), nsteps=np.int64(2), step=-1.0)
+    assert (cfg.template, cfg.search_radius, cfg.nsteps, cfg.step) == ((7, 7), (2, 3), 2, -1)
+    assert all(type(n) is int for n in (*cfg.template, *cfg.search_radius, cfg.nsteps, cfg.step))
+    with pytest.raises(ValueError, match="whole"):
+        vt.Tracker(7, search_radius=2).track(_small_z(), [9.0], [9.0], step=1.5)
 
 
 def test_min_peak_prominence_requires_template_at_least_3():
@@ -68,6 +103,13 @@ def test_nsteps_must_be_at_least_1():
 def test_min_samples_must_be_at_least_1():
     with pytest.raises(ValueError):
         TrackingConfig(template=(5, 5), search_velocity=(1.0, 1.0), min_samples=0)
+
+
+def test_default_of_min_samples_follows_the_template():
+    cfg = TrackingConfig(template=(5, 7), search_radius=2)
+    assert cfg.min_samples is None and cfg.samples_needed == 9
+    assert dataclasses.replace(cfg, template=13).samples_needed == 43
+    assert [dataclasses.replace(cfg, min_samples=n).samples_needed for n in (1, 3, 20)] == [3, 3, 20]
 
 
 def test_max_velocity_change_components_must_be_positive():
@@ -127,6 +169,28 @@ def test_t0_shape_mismatch():
         )
 
 
+def test_t0_must_be_whole():
+    for t0 in (0.5, [0.0, 1.5]):
+        with pytest.raises(ValueError, match="t0"):
+            vt.track(_small_z(), [9.0, 9.0], [9.0, 9.0], t0, template=5, search_radius=2)
+    vt.track(_small_z(), [9.0, 9.0], [9.0, 9.0], [0.0, np.nan], template=5, search_radius=2)
+
+
+@pytest.mark.parametrize("time", [
+    [0.0, 5.0, 5.0], [0.0, 5.0, 3.0], [0.0, np.nan, 2.0], [0.0, 1.0, np.inf],
+    [23.83, 0.0, 0.17],                                     # hours of the day, over midnight
+    np.array(["2026-01-01", "NaT", "2026-01-03"], dtype="datetime64[D]"),
+    np.array(["NaT", "2026-01-02", "2026-01-03"], dtype="datetime64[ns]"),
+    np.ma.array([0.0, 1.0, 2.0], mask=[0, 1, 0]),
+    np.ma.array(np.arange(3).astype("datetime64[s]"), mask=[0, 1, 0]),
+])
+def test_time_must_be_strictly_monotonic(time):
+    """Even in frames that no seed gets to: the times are wrong, so nothing can be relied on."""
+    for nsteps in (1, 2):
+        with pytest.raises(ValueError, match="increasing"):
+            vt.track(_small_z(nt=3), [9.0], [9.0], time=time, template=5, search_radius=2, nsteps=nsteps)
+
+
 def test_time_shape_mismatch():
     z = _small_z()
     with pytest.raises(ValueError):
@@ -146,6 +210,25 @@ def test_grid_dx_dy_must_be_nonzero():
         Grid(x0=0.0, y0=0.0, dx=0.0, dy=1.0)
     with pytest.raises(ValueError):
         Grid(x0=0.0, y0=0.0, dx=1.0, dy=0.0)
+
+
+@pytest.mark.parametrize("arguments", [
+    dict(unit_factor=0.0), dict(unit_factor=np.nan), dict(dx=np.nan), dict(dy=np.inf), dict(x0=np.nan), dict(y0=np.inf),
+])
+def test_grid_numbers_must_be_finite_and_unit_factor_nonzero(arguments):
+    with pytest.raises(ValueError):
+        Grid(**(dict(x0=0.0, y0=0.0, dx=1.0, dy=1.0) | arguments))
+
+
+@pytest.mark.parametrize("grid", ["Auto", dict(x0=0.0, y0=0.0, dx=2.0, dy=2.0), (0.0, 0.0, 2.0, 2.0), 2.0])
+def test_grid_of_another_type_is_not_ignored(grid):
+    with pytest.raises(ValueError, match="grid"):
+        vt.track(_small_z(), [9.0], [9.0], template=5, search_radius=2, grid=grid)
+    xr = pytest.importorskip("xarray")
+    z = _small_z()                                              # nor taken for "auto"
+    z = xr.DataArray(z, dims=("time", "y", "x"), coords=dict(y=np.arange(z.shape[1]), x=np.arange(z.shape[2])))
+    with pytest.raises(ValueError, match="grid"):
+        vt.track(z, [9.0], [9.0], template=5, search_radius=2, grid=grid)
 
 
 # ---------------------------------------------------------------------------

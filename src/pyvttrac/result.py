@@ -13,13 +13,13 @@ def _separable_seed_axes(seed_x: np.ndarray, seed_y: np.ndarray):
     """If `seed_x`/`seed_y` are 2-D and come from an `np.meshgrid`-style grid
     (each constant along the other array's varying axis, as `seed_grid()`
     produces), return the two independent 1-D axes `(x_1d, y_1d)` with
-    `x_1d` varying along axis 1 and `y_1d` along axis 0. Otherwise `None`.
+    `x_1d` varying along axis 1 and `y_1d` along axis 0. Otherwise `None`,
+    also if they are only close to such a grid: the axes would misplace the
+    seeds then.
     """
     if seed_x.ndim != 2 or seed_y.shape != seed_x.shape:
         return None
-    if not np.allclose(seed_x, seed_x[0:1, :]):
-        return None
-    if not np.allclose(seed_y, seed_y[:, 0:1]):
+    if not ((seed_x == seed_x[0:1, :]).all() and (seed_y == seed_y[:, 0:1]).all()):
         return None
     return seed_x[0, :], seed_y[:, 0]
 
@@ -42,7 +42,8 @@ class TrackResult:
     was produced: the `Grid` used (`None` if tracking was done in index
     units), the seed positions as passed to `track()` (in whatever units
     `x0`/`y0` were given in -- physical units when `grid` is set, index
-    units otherwise), and the `(iy, ix)` pixel search radius actually used.
+    units otherwise), and the `(iy, ix)` pixel search radius actually used
+    (the largest one, if unevenly spaced `time` makes it vary).
     `TrackResult.to_xarray()` uses `grid`/`seed_x`/`seed_y` to fill in
     coordinate units and seed coordinates automatically.
 
@@ -104,10 +105,10 @@ class TrackResult:
         - Discovery attributes tied to *your* deployment (`institution`,
           `creator_name`, `creator_email`, `license`, `id`,
           `naming_authority`, `project`, ...) -- pass via `global_attrs`.
-        - Physical units for `x`/`y`/`vx`/`vy`/`templates` when you tracked in
-          physical coordinates (via `grid=`) or `z` has known units --
-          `TrackResult` doesn't retain the `Grid` used, so pass e.g.
-          `units={"x": "m", "y": "m", "vx": "m s-1", "vy": "m s-1"}`.
+        - Physical units for `x`/`y`/`vx`/`vy` when you tracked in physical
+          coordinates (via `grid=`) and the `Grid` has no `x_units`/`y_units`/
+          `velocity_units`, and for `templates` when `z` has known units --
+          pass e.g. `units={"x": "m", "y": "m", "vx": "m s-1", "vy": "m s-1"}`.
           `count`/`status`/`t_index`/`score`/`step`/`step_v` are always
           dimensionless and shouldn't need overriding.
 
@@ -148,7 +149,7 @@ class TrackResult:
         )
         coords = dict(
             step=(np.arange(nsteps + 1) - self.step_offset) * self.step,
-            step_v=(np.arange(nsteps) - self.step_offset) * self.step + 0.5 * np.sign(self.step),
+            step_v=(np.arange(nsteps) - self.step_offset + 0.5) * self.step,  # halfway between
         )
         if self.templates is not None:
             data_vars["templates"] = (["step", "ny_sub", "nx_sub", *seed_dims], self.templates)
@@ -167,7 +168,7 @@ class TrackResult:
             "y": "y position",
             "vx": "x-component velocity between consecutive tracked points",
             "vy": "y-component velocity between consecutive tracked points",
-            "score": "template-matching score at the tracked position",
+            "score": "template-matching score of the best window",
             "templates": "template sub-image at each tracking step",
             "score_grids": "template-matching score over the full search window",
             "step": "tracking step index relative to the initial position, scaled by `step`",
@@ -248,42 +249,30 @@ class TrackResult:
             ) from e
 
         nsteps = self.vx.shape[0]
-        count = self.count.reshape(-1)
-        status = self.status.reshape(-1)
-        t_index = self.t_index.reshape(nsteps + 1, -1)
-        x = self.x.reshape(nsteps + 1, -1)
-        y = self.y.reshape(nsteps + 1, -1)
-        vx = self.vx.reshape(nsteps, -1)
-        vy = self.vy.reshape(nsteps, -1)
-        score = self.score.reshape(nsteps, -1)
+        n_seed = self.count.size
 
-        n_seed = count.shape[0]
-        seed_idx = np.repeat(np.arange(n_seed), nsteps + 1)
-        step_idx = np.tile(np.arange(nsteps + 1), n_seed)
+        def per_seed(a):
+            return np.repeat(a.reshape(-1), nsteps + 1)
 
-        vx_col = np.full(n_seed * (nsteps + 1), np.nan)
-        vy_col = np.full(n_seed * (nsteps + 1), np.nan)
-        score_col = np.full(n_seed * (nsteps + 1), np.nan)
-        row = 0
-        for m in range(n_seed):
-            for step in range(nsteps + 1):
-                if step >= 1:
-                    vx_col[row] = vx[step - 1, m]
-                    vy_col[row] = vy[step - 1, m]
-                    score_col[row] = score[step - 1, m]
-                row += 1
+        def per_point(a):
+            return a.reshape(nsteps + 1, n_seed).T.reshape(-1)
+
+        def per_step(a):  # nothing to show at step 0
+            out = np.full((n_seed, nsteps + 1), np.nan)
+            out[:, 1:] = a.reshape(nsteps, n_seed).T
+            return out.reshape(-1)
 
         return pd.DataFrame(
             dict(
-                seed=seed_idx,
-                step=step_idx,
-                count=count[seed_idx],
-                status=status[seed_idx],
-                t_index=t_index[step_idx, seed_idx],
-                x=x[step_idx, seed_idx],
-                y=y[step_idx, seed_idx],
-                vx=vx_col,
-                vy=vy_col,
-                score=score_col,
+                seed=np.repeat(np.arange(n_seed), nsteps + 1),
+                step=np.tile(np.arange(nsteps + 1) - self.step_offset, n_seed),
+                count=per_seed(self.count),
+                status=per_seed(self.status),
+                t_index=per_point(self.t_index),
+                x=per_point(self.x),
+                y=per_point(self.y),
+                vx=per_step(self.vx),
+                vy=per_step(self.vy),
+                score=per_step(self.score),
             )
         )

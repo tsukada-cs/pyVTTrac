@@ -40,6 +40,10 @@ class Grid:
     def __post_init__(self):
         if self.dx == 0 or self.dy == 0:
             raise ValueError("Grid.dx and Grid.dy must be non-zero")
+        if self.unit_factor == 0:
+            raise ValueError("Grid.unit_factor must be non-zero")
+        if not np.isfinite([self.x0, self.y0, self.dx, self.dy, self.unit_factor]).all():
+            raise ValueError("Grid.x0, .y0, .dx, .dy and .unit_factor must be finite")
 
     def to_index_x(self, x_phys):
         return (np.asarray(x_phys, dtype=np.float64) - self.x0) / self.dx
@@ -93,9 +97,11 @@ class Grid:
 def _uniform_step(coord: np.ndarray, axis_name: str) -> float:
     if coord.size < 2:
         raise ValueError(f"{axis_name} coordinate must have at least 2 points to infer a Grid")
-    diffs = np.diff(coord)
-    step = diffs[0]
-    if step == 0 or not np.allclose(diffs, step, rtol=1e-6):
+    # From end to end: the difference of two neighbors can be off by the rounding
+    # of the coordinates (often float32), which adds up over the whole axis.
+    step = (coord[-1] - coord[0]) / (coord.size - 1)
+    deviation = np.abs(coord - (coord[0] + step * np.arange(coord.size)))
+    if step == 0 or not (deviation <= 0.01 * abs(step)).all():  # also if any is NaN
         raise ValueError(
             f"{axis_name} coordinate is not equally spaced; pass an explicit `Grid` "
             'instead of grid="auto" (non-equally-spaced grids are outside the algorithm\'s scope)'
