@@ -65,7 +65,7 @@ ds = res.to_xarray()
 | `peak_inside_th` | `min_peak_prominence` | |
 | `use_init_temp` | `fixed_template` | |
 | `score_method` | `method` | Same values: `"xcor"`, `"ncov"`. |
-| `subgrid`, `subgrid_gaus` (2 bools) | `subgrid="paraboloid"` / `"gaussian"` / `None` | The two v1 booleans collapse into one parameter. |
+| `subgrid`, `subgrid_gaus` (2 bools) | `subgrid="paraboloid5"` / `"gaussian5"` / `None` | The two v1 booleans collapse into one parameter. The default, `"paraboloid"`, also uses the scores at the four corners ([why](api.md#the-peak-between-pixels)). |
 | `zmiss` | `missing_value` | NaN and infinity in `z` are *also* always treated as missing now, regardless of `missing_value` (new in v2). |
 | `fmiss`, `imiss` | *(removed)* | v1 let you pick the missing-value sentinels (default `-999.0`/`-999`); v2 always uses `NaN`/`-1` (see below) and does not expose a choice. |
 | `out_subimage`, `out_score_ary` | `diagnostics=True` | Both diagnostic outputs are now controlled by one flag: `TrackResult.templates` / `.score_grids`. |
@@ -172,6 +172,8 @@ where it returns wrong displacements with status 0 (`OK`) or rejects good ones:
    `VTTrac.jl` takes the height of the peak that it fits to the scores (with
    `subgrid`). This is no correlation: it is higher than that of any window, and
    often above 1. The same threshold is therefore a little stricter now.
+9. **The peak between pixels**: the axes of the fitted paraboloid may be tilted.
+   `subgrid="paraboloid5"` and `"gaussian5"` are the fits of `VTTrac.jl`.
 
 Positions, velocities and scores are the same otherwise, up to rounding errors
 (see `tests/test_golden.py`).

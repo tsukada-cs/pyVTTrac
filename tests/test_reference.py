@@ -68,7 +68,7 @@ def _random_case(number):
         nsteps=int(rng.integers(1, 4)),
         step=int(rng.choice([1, 1, 1, -1, 2])),
         method=str(rng.choice(["xcor", "ncov"], p=[0.8, 0.2])),
-        subgrid=[None, "paraboloid", "gaussian"][rng.choice(3, p=[0.2, 0.6, 0.2])],
+        subgrid=[None, "paraboloid", "gaussian", "paraboloid5", "gaussian5"][rng.choice(5, p=[0.2, 0.4, 0.2, 0.1, 0.1])],
         min_score=(float(rng.choice([-1.0, 0.4, 0.8])), float(rng.choice([-1.0, 0.4, 0.7]))),
         fixed_template=chance(0.3),
         min_samples=[1, None, nsy * nsx // 2 + 1][rng.choice(3)],

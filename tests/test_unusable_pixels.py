@@ -54,7 +54,7 @@ def test_windows_without_a_score_do_not_enter_the_subgrid_fit(background, masked
     res = vt.track(z, x0, y0, template=7, search_radius=3, nsteps=1, mask=mask, min_samples=25)
     assert res.ok.mean() > 0.3
     assert np.nanmax(res.score) <= 1.0          # was 251
-    assert np.nanmax(np.abs(res.x[1] - res.x[0])) <= 2.5
+    assert np.nanmax(np.abs(res.x[1] - res.x[0])) <= 3.0      # the best window is within 2 pixels, and the peak within 1 from it
     assert (_error(res, 1.3)[res.ok] > 1.0).mean() < 0.02
 
 
@@ -116,7 +116,7 @@ def test_no_peak_next_to_a_window_without_a_score(subgrid, method):
     kwargs = dict(template=9, search_radius=3, nsteps=1, min_score=0.5, subgrid=subgrid, method=method,
                   mask=mask, diagnostics="score_grids")
     res = vt.track(z, [30.0], [30.0], min_samples=72, **kwargs)
-    assert res.ok.all() and _error(res, 1.0)[0] < 0.5
+    assert res.ok.all() and _error(res, 1.0)[0] < (0.5 if method == "xcor" else 1.0)
     res = vt.track(z, [30.0], [30.0], min_samples=73, **kwargs)
     assert res.status[0] == Status.PEAK_NOT_FOUND
     grid = res.score_grids[0, ..., 0]

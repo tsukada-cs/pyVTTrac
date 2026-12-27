@@ -35,7 +35,7 @@ These are the same ones `Tracker(...)` accepts, for reuse across multiple
 | `search_radius` | `(iy, ix)`, pixels | `None` | Search range as a pixel radius directly, at least 1. Mutually exclusive with `search_velocity`. |
 | `nsteps` | int | `2` | Number of tracking steps per seed. |
 | `method` | `"xcor"` \| `"ncov"` | `"xcor"` | Scoring: cross-correlation coefficient, or covariance normalized by the template's own variance. |
-| `subgrid` | `"paraboloid"` \| `"gaussian"` \| `None` | `"paraboloid"` | Subgrid peak refinement method, or `None` for integer-pixel tracking. |
+| `subgrid` | `"paraboloid"` \| `"gaussian"` \| `"paraboloid5"` \| `"gaussian5"` \| `None` | `"paraboloid"` | How to find [the peak between pixels](#the-peak-between-pixels), or `None` for integer-pixel tracking. The two with a 5 are the methods of 2.x. |
 | `step` | int | `1` | Index stride between tracked frames; negative = backward tracking. Must be nonzero. On `Tracker.track()`, also accepted as a per-call keyword (`tracker.track(z, x0, y0, step=-1)`) that overrides the `Tracker`'s configured `step` for that call only, without mutating `tracker.config` — useful for running forward and backward tracking from one `Tracker`. |
 | `min_score` | float or `(first, subsequent)` | `(0.8, 0.7)` | Minimum `score` (see [`TrackResult`](#trackresult)) to accept a step; a scalar applies to both. |
 | `max_velocity_change` | `(dvy, dvx)` | `None` | Reject a step whose velocity differs from the previous step's by more than this in *either* component. Both must be given and positive. |
@@ -280,6 +280,38 @@ The score peak must have a score on all four sides (`PEAK_NOT_FOUND`). Next to a
 window without one, it cannot be refined, and it is often wrong even to the
 nearest pixel: the template might match better there, or a few pixels at its edge
 are the only ones with any contrast.
+
+## The peak between pixels
+
+Windows are whole pixels apart, but patterns move by any distance. With
+`subgrid="paraboloid"`, the displacement is where a paraboloid through the scores around the
+best window is highest. Let `x` and `y` count from this window, and `c` be its score:
+
+```
+f(x, y) = c + gx·x + gy·y - (cxx·x² + 2·cxy·x·y + cyy·y²) / 2
+
+gx  = (right - left) / 2          cxx = 2·c - left - right
+gy  = (above - below) / 2         cyy = 2·c - below - above
+cxy = (right below + left above - right above - left below) / 4
+```
+
+"right" is the score of the window one pixel to the right, "above" that of the one at
+`y + 1`, and so on. The highest point is where both slopes are 0:
+
+```
+x = (cyy·gx - cxy·gy) / (cxx·cyy - cxy²)
+y = (cxx·gy - cxy·gx) / (cxx·cyy - cxy²)
+```
+
+`cxy` tells how the peak is tilted. A round pattern has none. If the pattern is longer in one
+direction, so is the peak. If this direction is neither x nor y, the best `x` depends on
+`y`, and fitting them one by one (`x = gx / cxx`, `y = gy / cyy`) misses the top. That is
+what `"paraboloid5"` does, as did versions before 3.0.0. It is also used where the corners are of
+no use: if one of them has no score, or if the highest point would be more than a pixel away.
+
+`"gaussian"` and `"gaussian5"` do the same with the logarithms of the scores, all of which must
+be positive. This is exact for a peak in the shape of a Gaussian. Correlations of real images
+are not, and there is usually little difference.
 
 ## Input validation
 

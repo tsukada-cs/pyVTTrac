@@ -218,7 +218,7 @@ class Reference:
         self.score_error, self.position_error = tolerance[l, k], 0.0
         if self.subgrid is None:
             return l, k, score, margin
-        if self.subgrid == "gaussian":
+        if self.subgrid.startswith("gaussian"):
             if self.less(min(left, right, below, above), 0.0, near, "positive scores") or min(left, right, below, above) <= 0:
                 raise Failed(S.PEAK_NOT_FOUND)
             near = near / min(left, right, below, above)
@@ -228,7 +228,33 @@ class Reference:
             if self.less(curve, 0.0, 4 * near, "curvature") or curve == 0:
                 raise Failed(S.PEAK_NOT_FOUND)
         self.position_error = 1e-9 + 4 * near / min(curve_x, curve_y)
-        return l + (above - below) / (2 * curve_y), k + (right - left) / (2 * curve_x), score, margin
+        apart = np.array([(above - below) / (2 * curve_y), (right - left) / (2 * curve_x)])
+        y, x = self.vertex(s[l - 1:l + 2, k - 1:k + 2], near, apart)
+        return l + y, k + x, score, margin
+
+    def vertex(self, scores, near, apart):
+        """The highest point of the paraboloid through the 3 * 3 scores around the best window, relative to
+        this window; `apart`, which leaves out the corners, if there is none within a pixel."""
+        if self.subgrid.endswith("5") or np.isnan(scores).any():
+            return apart
+        if self.subgrid.startswith("gaussian"):
+            if self.less(scores.min(), 0.0, near * scores[1, 1], "positive corners") or scores.min() <= 0:
+                return apart
+            near = near * scores[1, 1] / scores.min()
+            scores = np.log(scores)
+        d = np.arange(-1, 2)
+        slope = np.array([(d @ scores)[1], (scores @ d)[1]]) / 2                    # for y and x: central differences
+        mixed = d @ scores @ d / 4
+        hessian = np.array([[np.diff(scores[:, 1], 2)[0], mixed], [mixed, np.diff(scores[1], 2)[0]]])
+        flattest = -np.linalg.eigvalsh(hessian)[1]                                   # curvature along the long axis of the peak
+        if self.less(flattest, 0.0, 5 * near, "curvature of the paraboloid") or flattest == 0:
+            return apart
+        vertex = np.linalg.solve(hessian, -slope)
+        error = 1e-9 + 8 * near / flattest * (1 + np.abs(vertex).max())
+        if self.less(1.0, np.abs(vertex).max(), error, "distance of the vertex"):
+            return apart
+        self.position_error = error
+        return vertex
 
 
 def check(res, ref, x0, y0, t0, first_guess=(0.0, 0.0), seeds=None):

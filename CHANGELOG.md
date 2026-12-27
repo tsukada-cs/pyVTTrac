@@ -22,11 +22,17 @@
   it. With `method="xcor"`, it is the correlation coefficient of the template and
   this window. Before, `score` was the height of the peak that `subgrid` fits to
   the scores. This is no correlation: it could exceed 1, and a step passed
-  `min_score` although no window correlated that well. Positions and velocities
-  are the same, but the same `min_score` is a little stricter now. For images of
-  clouds, lowering it by 0.01 to 0.03 accepts about as many steps as before; for
-  finer textures and `subgrid="gaussian"`, it takes more. Do not mix scores from
-  before and after this change. (With `subgrid=None`, nothing changes.)
+  `min_score` although no window correlated that well. The same `min_score` is a
+  little stricter now. For images of clouds, lowering it by 0.01 to 0.03 accepts
+  about as many steps as before; for finer textures and `subgrid="gaussian"`, it
+  takes more. Do not mix scores from before and after this change. (With
+  `subgrid=None`, nothing changes.)
+- **The peak between pixels** is that of a paraboloid whose axes may be tilted: the
+  fit also uses the scores at the four corners. Before, x and y were fitted one by
+  one, which misses the peak if the pattern is longer in a direction that is
+  neither x nor y. Positions and velocities change by a fraction of a pixel.
+  `subgrid="paraboloid5"` and `"gaussian5"` find the peak as before. See "The peak
+  between pixels" in `docs/api.md`.
 - **`min_samples`** is a quarter of the template's pixels by default, instead of 1.
   It matters only with a `mask`. A few visible pixels often correlate by chance,
   so fewer of the accepted steps are wrong now. Large templates are given up

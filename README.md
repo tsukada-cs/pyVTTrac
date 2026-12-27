@@ -66,9 +66,10 @@ code table.
   (`method="xcor"`, the default — `cov(x',y')/sig(x)/sig(y)`) or normalized
   covariance (`method="ncov"` — `cov(x',y')/sig(x)^2`), where `x` is the
   template and `y` is the slid target sub-image.
-- **Subgrid refinement**: an optional 5-point paraboloid (`subgrid="paraboloid"`,
-  the default) or Gaussian (`subgrid="gaussian"`) fit around the score peak,
-  or disable it entirely (`subgrid=None`) for integer-pixel tracking.
+- **Subgrid refinement**: an optional paraboloid (`subgrid="paraboloid"`, the
+  default) or Gaussian (`subgrid="gaussian"`) through the best score and its
+  eight neighbors, whose axes may be tilted, or disable it entirely
+  (`subgrid=None`) for integer-pixel tracking.
   Non-integer seed positions are read via bilinear interpolation either way.
 - **Multi-step tracking**: each seed is tracked for `nsteps` steps of `step`
   frames each (`step` can be negative, for backward tracking), carrying the

@@ -64,6 +64,7 @@ CASES = {
     "every other frame": dict(step=2, nsteps=2),
     "margin": dict(min_score_margin=0.3),
     "gaussian": dict(subgrid="gaussian"),
+    "without the corners": dict(subgrid="paraboloid5"),
     "whole pixels": dict(subgrid=None),
     "screening": dict(min_contrast=2.0, min_peak_prominence=0.01, max_velocity_change=(0.5, 0.5)),
     "covariance": dict(method="ncov"),

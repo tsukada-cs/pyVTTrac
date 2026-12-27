@@ -475,7 +475,7 @@ def _track_impl(
         zf, t[frames], zmiss, use_mask, masked_f, config.samples_needed,
         nsx, nsy, radii[:, 1], radii[:, 0], effective_step, nsteps,
         tid0_f, x0_f, y0_f, vxg_f, vyg_f,
-        method_code, config.use_subgrid, config.use_gaussian_subgrid,
+        method_code, config.use_subgrid, config.use_gaussian_subgrid, config.use_subgrid_corners,
         sth0, sth1, use_vch, vxch, vych, use_peak_th, peak_th, use_cth, cth,
         use_mth, mth,
         config.fixed_template, nthreads,

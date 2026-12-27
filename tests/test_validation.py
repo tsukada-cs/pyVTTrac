@@ -79,7 +79,7 @@ def test_subgrid_must_be_valid_choice():
     with pytest.raises(ValueError):
         TrackingConfig(template=(5, 5), search_velocity=(1.0, 1.0), subgrid="bogus")
     # valid choices must not raise
-    for s in ("paraboloid", "gaussian", None):
+    for s in ("paraboloid", "gaussian", "paraboloid5", "gaussian5", None):
         TrackingConfig(template=(5, 5), search_velocity=(1.0, 1.0), subgrid=s)
 
 

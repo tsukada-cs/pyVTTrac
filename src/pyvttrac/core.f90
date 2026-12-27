@@ -85,7 +85,7 @@ contains
        nsx, nsy, ixhw, iyhw, &
        itstep, nsteps, &
        n, tid0, x0, y0, vx0, vy0, &
-       method, subgrid, subgrid_gaus, &
+       method, subgrid, subgrid_gaus, subgrid_corners, &
        sth0, sth1, use_vch, vxch, vych, use_peak_th, peak_th, use_cth, cth, &
        use_mth, mth, &
        fixed_template, &
@@ -117,7 +117,7 @@ contains
 
     ! -- scoring --------------------------------------------------------------
     integer, intent(in) :: method  ! 0=xcor, 1=ncov
-    logical, intent(in) :: subgrid, subgrid_gaus
+    logical, intent(in) :: subgrid, subgrid_gaus, subgrid_corners    ! see `refine_peak`
 
     ! -- screening --------------------------------------------------------------
     real(dp), intent(in) :: sth0, sth1
@@ -401,7 +401,7 @@ contains
         call region_peak(w%r, use_mth, peak)
       end if
 
-      call refine_peak(peak, w%r%nk, w%r%nl, subgrid, subgrid_gaus, kpi_r, lpi_r, ok)
+      call refine_peak(peak, w%r%nk, w%r%nl, subgrid, subgrid_gaus, subgrid_corners, kpi_r, lpi_r, ok)
       if (.not. ok) then
         status(m) = ST_PEAK_NOT_FOUND
         return
@@ -638,91 +638,83 @@ contains
   end subroutine make_groups
 
   !===========================================================================
-  ! Position of the score peak from the scores of five windows, by an optional
-  ! 5-point fit. Mirrors VTTrac.jl's find_score_peak. `ok` is false if there is
-  ! no peak inside the search region, or if the template might match even better
-  ! next to the peak: at the edge, or where a window has no score.
-  ! (VTTrac.jl v2.0.0 fits the peak to its -999 for such windows.)
+  ! Position of the score peak from the scores of the best window and its
+  ! neighbors. `ok` is false if there is no peak inside the search region, or if
+  ! the template might match even better next to the peak: at the edge, or where
+  ! a window has no score. (VTTrac.jl v2.0.0 fits the peak to its -999 for such
+  ! windows.)
+  !
+  ! With `subgrid`, the peak is the vertex of a paraboloid. x and y count from
+  ! the best window, whose score is c:
+  !
+  !     f(x, y) = c + gx*x + gy*y - (cxx*x**2 + 2*cxy*x*y + cyy*y**2)/2.
+  !
+  ! Central differences between the neighbors give all coefficients: gx, gy, cxx
+  ! and cyy those on the four sides, cxy those at the four corners. (If f is a
+  ! paraboloid, all nine scores lie on it.) At the vertex, both derivatives of f
+  ! are 0:
+  !
+  !     cxx*x + cxy*y = gx,     cxy*x + cyy*y = gy.
+  !
+  ! cxy tells how the axes of the peak are tilted. Without it, x = gx/cxx and
+  ! y = gy/cyy. This is the fit of VTTrac.jl v2.0.0 (find_subgrid_peak_5pt_epara),
+  ! and off the peak if its axes are neither along x nor y. It remains for
+  ! `use_corners` = .false., and where cxy is of no use: if a corner has no score,
+  ! if the paraboloid has no highest point, or if this is more than a pixel away
+  ! and thus outside of the scores that it is made of.
+  !
+  ! `use_gaussian` fits the logarithms of the scores, which must be positive
+  ! then (find_subgrid_peak_5pt_gaus).
   !===========================================================================
-  pure subroutine refine_peak(p, nk, nl, subgrid, use_gaussian, kpi, lpi, ok)
+  pure subroutine refine_peak(p, nk, nl, subgrid, use_gaussian, use_corners, kpi, lpi, ok)
     type(peak_t), intent(in) :: p
     integer, intent(in) :: nk, nl                  ! number of windows in x and y
-    logical, intent(in) :: subgrid, use_gaussian
+    logical, intent(in) :: subgrid, use_gaussian, use_corners
     real(dp), intent(out) :: kpi, lpi
     logical, intent(out) :: ok
-    real(dp) :: dk, dl
-    logical :: failed
+    real(dp) :: side(4), corner(4), gx, gy, cxx, cyy, cxy, det, x, y, xc, yc
 
     kpi = 0.0_dp; lpi = 0.0_dp
     ok = p%k > 1 .and. p%k < nk .and. p%l > 1 .and. p%l < nl
     if (.not. ok) return
-    ok = .not. any(ieee_is_nan([p%left, p%right, p%below, p%above]))
+    side = [p%left, p%right, p%below, p%above]
+    ok = .not. any(ieee_is_nan(side))
     if (.not. ok) return
     if (.not. subgrid) then
       kpi = real(p%k, dp); lpi = real(p%l, dp)
       return
     end if
+
+    corner = p%corner
     if (use_gaussian) then
-      call subgrid_peak_gaussian(p%c, p%left, p%right, p%below, p%above, dk, dl, failed)
+      ok = p%c > 0.0_dp .and. all(side > 0.0_dp)
+      if (.not. ok) return
+      side = log(side) - log(p%c)
+      if (use_corners .and. all(corner > 0.0_dp)) then
+        corner = log(corner) - log(p%c)
+      else
+        corner = ieee_value(corner, ieee_quiet_nan)
+      end if
     else
-      call subgrid_peak_epara(p%c, p%left, p%right, p%below, p%above, dk, dl, failed)
+      side = side - p%c; corner = corner - p%c
     end if
-    ok = .not. failed
+    cxx = -(side(1) + side(2)); cyy = -(side(3) + side(4))
+    ok = all(side <= 0.0_dp) .and. cxx > 0.0_dp .and. cyy > 0.0_dp
     if (.not. ok) return
-    kpi = real(p%k, dp) + dk
-    lpi = real(p%l, dp) + dl
+    gx = 0.5_dp * (side(2) - side(1)); gy = 0.5_dp * (side(4) - side(3))
+    x = gx / cxx; y = gy / cyy
+    if (use_corners) then
+      cxy = 0.25_dp * ((corner(2) + corner(3)) - (corner(1) + corner(4)))
+      det = cxx * cyy - cxy**2
+      if (det > 0.0_dp) then                       ! not if cxy is NaN
+        xc = (cyy * gx - cxy * gy) / det; yc = (cxx * gy - cxy * gx) / det
+        if (max(abs(xc), abs(yc)) <= 1.0_dp) then
+          x = xc; y = yc
+        end if
+      end if
+    end if
+    kpi = real(p%k, dp) + x
+    lpi = real(p%l, dp) + y
   end subroutine refine_peak
-
-  !===========================================================================
-  ! 5-point elliptic-paraboloid subgrid peak. Mirrors
-  ! VTTrac.jl's find_subgrid_peak_5pt_epara.
-  !===========================================================================
-  pure subroutine subgrid_peak_epara(c, l, r, b, t, kp, lp, stat)
-    real(dp), intent(in) :: c, l, r, b, t
-    real(dp), intent(out) :: kp, lp
-    logical, intent(out) :: stat
-    real(dp) :: ld, rd, bd, td, p, q
-
-    ld = l - c; rd = r - c; bd = b - c; td = t - c
-    stat = .not. (ld <= 0.0_dp .and. rd <= 0.0_dp .and. bd <= 0.0_dp .and. td <= 0.0_dp &
-            .and. (ld < 0.0_dp .or. rd < 0.0_dp) .and. (bd < 0.0_dp .or. td < 0.0_dp))
-    if (stat) then
-      kp = 0.0_dp; lp = 0.0_dp
-      return
-    end if
-    p = -(ld + rd) / 2.0_dp
-    q = -(bd + td) / 2.0_dp
-    kp = (rd - ld) / (4.0_dp * p)
-    lp = (td - bd) / (4.0_dp * q)
-  end subroutine subgrid_peak_epara
-
-  !===========================================================================
-  ! 5-point Gaussian subgrid peak (log-space elliptic paraboloid). Mirrors
-  ! VTTrac.jl's find_subgrid_peak_5pt_gaus. Requires all five inputs positive.
-  !===========================================================================
-  pure subroutine subgrid_peak_gaussian(c, l, r, b, t, kp, lp, stat)
-    real(dp), intent(in) :: c, l, r, b, t
-    real(dp), intent(out) :: kp, lp
-    logical, intent(out) :: stat
-    real(dp) :: cc, lc, rc, bc, tc, p, q
-
-    stat = .not. (c > 0.0_dp .and. l > 0.0_dp .and. r > 0.0_dp .and. b > 0.0_dp .and. t > 0.0_dp)
-    if (stat) then
-      kp = 0.0_dp; lp = 0.0_dp
-      return
-    end if
-    cc = log(c)
-    lc = log(l) - cc; rc = log(r) - cc; bc = log(b) - cc; tc = log(t) - cc
-    stat = .not. (lc <= 0.0_dp .and. rc <= 0.0_dp .and. bc <= 0.0_dp .and. tc <= 0.0_dp &
-            .and. (lc < 0.0_dp .or. rc < 0.0_dp) .and. (bc < 0.0_dp .or. tc < 0.0_dp))
-    if (stat) then
-      kp = 0.0_dp; lp = 0.0_dp
-      return
-    end if
-    p = -(lc + rc) / 2.0_dp
-    q = -(bc + tc) / 2.0_dp
-    kp = (rc - lc) / (4.0_dp * p)
-    lp = (tc - bc) / (4.0_dp * q)
-  end subroutine subgrid_peak_gaussian
 
 end module pyvttrac_core

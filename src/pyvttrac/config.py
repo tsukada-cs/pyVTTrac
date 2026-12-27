@@ -8,6 +8,10 @@ import numpy as np
 
 Pair = Tuple[float, float]
 
+# How to find the peak between pixels. Those with a 5 leave out the scores at the four
+# corners, i.e. the tilt of the peak, as versions before 3.0.0 and VTTrac.jl do.
+SUBGRID = ("paraboloid", "gaussian", "paraboloid5", "gaussian5", None)
+
 
 def _float_pair(value, name: str) -> Pair:
     if np.isscalar(value):
@@ -50,7 +54,7 @@ class TrackingConfig:
     search_radius: Optional[Tuple[int, int]] = None  # (iy, ix), pixels
     nsteps: int = 2
     method: str = "xcor"
-    subgrid: Optional[str] = "paraboloid"  # "paraboloid" | "gaussian" | None
+    subgrid: Optional[str] = "paraboloid"  # one of SUBGRID
     step: int = 1
     min_score: Union[float, Pair] = (0.8, 0.7)
     max_velocity_change: Optional[Pair] = None  # (dvy, dvx)
@@ -94,8 +98,8 @@ class TrackingConfig:
             raise ValueError("`min_score_margin` must be >= 0")
         if self.method not in ("xcor", "ncov"):
             raise ValueError('`method` must be "xcor" or "ncov"')
-        if self.subgrid not in ("paraboloid", "gaussian", None):
-            raise ValueError('`subgrid` must be "paraboloid", "gaussian", or None')
+        if self.subgrid not in SUBGRID:
+            raise ValueError(f"`subgrid` must be one of {', '.join(map(repr, SUBGRID))}")
         if (self.search_velocity is None) == (self.search_radius is None):
             raise ValueError(
                 "exactly one of `search_velocity` or `search_radius` must be specified"
@@ -126,4 +130,8 @@ class TrackingConfig:
 
     @property
     def use_gaussian_subgrid(self) -> bool:
-        return self.subgrid == "gaussian"
+        return self.subgrid in ("gaussian", "gaussian5")
+
+    @property
+    def use_subgrid_corners(self) -> bool:
+        return self.subgrid in ("paraboloid", "gaussian")

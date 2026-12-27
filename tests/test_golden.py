@@ -69,7 +69,7 @@ def _run_case(path, **changes):
 
     subgrid = None
     if params["subgrid"]:
-        subgrid = "gaussian" if params["subgrid_gaus"] else "paraboloid"
+        subgrid = "gaussian5" if params["subgrid_gaus"] else "paraboloid5"
 
     max_velocity_change = None
     if params["vxch"] is not None and params["vych"] is not None:
@@ -195,7 +195,7 @@ def test_reference_for_golden_inputs(path):
         radius=res.search_radius,
         step=params["itstep"],
         method=params["score_method"],
-        subgrid=("gaussian" if params["subgrid_gaus"] else "paraboloid") if params["subgrid"] else None,
+        subgrid=("gaussian5" if params["subgrid_gaus"] else "paraboloid5") if params["subgrid"] else None,
         min_score=(params["Sth0"], params["Sth1"]),
         max_velocity_change=None if params["vxch"] is None else (params["vych"], params["vxch"]),
         min_contrast=params["Cth"],

@@ -559,9 +559,11 @@ contains
       if (k0 == 1 .or. k0 == nk .or. l0 == 1 .or. l0 == nl) return
       peak%left = g(k0 - 1, l0) / std; peak%right = g(k0 + 1, l0) / std
       peak%below = g(k0, l0 - 1) / std; peak%above = g(k0, l0 + 1) / std
+      peak%corner = [g(k0 - 1, l0 - 1), g(k0 + 1, l0 - 1), g(k0 - 1, l0 + 1), g(k0 + 1, l0 + 1)] / std
       if (want_edge) peak%edge = max(top(1), top(nl), maxval(g(1, 1:nl)), maxval(g(nk, 1:nl))) / std
       ! 0 is for a constant window, which has no score.
-      s%on(i) = all([peak%left, peak%right, peak%below, peak%above] /= 0.0_dp) .and. .not. (want_edge .and. peak%edge == 0.0_dp)
+      s%on(i) = all([peak%left, peak%right, peak%below, peak%above, peak%corner] /= 0.0_dp) &
+                .and. .not. (want_edge .and. peak%edge == 0.0_dp)
     end associate
   end subroutine find_peak
 

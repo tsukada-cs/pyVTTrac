@@ -29,6 +29,7 @@ module pyvttrac_scoring
     real(dp) :: c                          ! the score
     real(dp) :: left, right, below, above  ! those of the neighboring windows, if k and l are not at the edge;
                                            ! NaN if they have none
+    real(dp) :: corner(4)                  ! likewise at (k-1, l-1), (k+1, l-1), (k-1, l+1) and (k+1, l+1)
     real(dp) :: edge                       ! the highest score at the edge of the region; -huge if there is none
   end type peak_t
 
@@ -393,6 +394,8 @@ contains
     associate (scr => r%scr, nk => r%nk, nl => r%nl)
       peak%left = real(scr(peak%k - 1, peak%l), dp); peak%right = real(scr(peak%k + 1, peak%l), dp)
       peak%below = real(scr(peak%k, peak%l - 1), dp); peak%above = real(scr(peak%k, peak%l + 1), dp)
+      peak%corner(1:2) = real(scr(peak%k - 1:peak%k + 1:2, peak%l - 1), dp)
+      peak%corner(3:4) = real(scr(peak%k - 1:peak%k + 1:2, peak%l + 1), dp)
       if (.not. want_edge) return
       edge = -huge(edge)
       do k = 1, nk
