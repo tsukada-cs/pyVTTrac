@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## 3.0.0
+
+Tracking is several times faster, and wrong results that came with `Status.OK` are
+fixed. The API is that of 2.x with additions, but `score` has another meaning, and
+results change in the cases below.
+
+### Upgrading from 2.x
+
+- **Thresholds for `score`** are a little stricter now, because it is no longer
+  the height of a fitted peak. The defaults are the same numbers as before. Lower
+  yours by 0.01 to 0.03 if you want to keep about as many vectors. The scores in
+  files written by 2.x are of the old kind: do not compare them with new ones.
+- **Positions and velocities** change by a fraction of a pixel, because the peak of
+  the scores may be tilted now. `subgrid="paraboloid5"` finds it as 2.x did.
+- **With a `mask`**, a quarter of the template must be visible by default. Set
+  `min_samples` to change this.
+- **Where images have constant areas**, some seeds that used to be `OK` now end
+  with `PEAK_NOT_FOUND` or `LOW_CONTRAST`. Their displacements were arbitrary.
+- **Input that was accepted silently** may raise a `ValueError`, such as fractions
+  for numbers of pixels, or `time` that is not strictly increasing or decreasing.
+- `templates` and `score_grids` are `NaN` where nothing was computed.
+- `Status` has a new value, `SCORE_MARGIN_TOO_SMALL` (10).
 
 ### Added
 
